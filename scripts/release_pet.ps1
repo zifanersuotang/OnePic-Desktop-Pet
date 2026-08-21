@@ -51,6 +51,22 @@ Remove-Item Env:QT_QPA_PLATFORM -ErrorAction SilentlyContinue
 $hybridPetWindowSmokePassed = $false
 $activeManifest = Join-Path $projectRoot "user_assets\pet\manifest.json"
 $activeManifestData = Get-Content -LiteralPath $activeManifest -Raw -Encoding UTF8 | ConvertFrom-Json
+$actionMenuDisplayHeight = 360
+if (
+    $null -ne $activeManifestData.recommended_display_height -and
+    [int]$activeManifestData.recommended_display_height -gt 0
+) {
+    $actionMenuDisplayHeight = [int]$activeManifestData.recommended_display_height
+}
+$actionMenuSmokeRoot = Join-Path $projectRoot ".test-sandbox\release-smoke\$runId\interaction-menu"
+& $python ".\tools\smoke_interaction_menu.py" `
+    --manifest $activeManifest `
+    --output (Join-Path $actionMenuSmokeRoot "report.json") `
+    --capture (Join-Path $actionMenuSmokeRoot "interaction-menu.png") `
+    --display-height $actionMenuDisplayHeight
+if ($LASTEXITCODE -ne 0) {
+    throw "互动动作菜单去重与真实点击烟测失败。"
+}
 if (
     $null -ne $activeManifestData.hybrid_runtime -and
     $activeManifestData.hybrid_runtime.enabled

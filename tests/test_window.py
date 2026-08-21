@@ -1,8 +1,8 @@
 """
 本模块验证桌面宠物窗口的连续帧控制、表情符号、轮廓遮罩、DPI 渲染缓存、分区互动、
 自拍成片，以及滚轮缩放设置、可切换活动区域、本地台词气泡、稳定追鼠标、陪打字、专注庆祝、招牌动作、可选走路样式、
-扩展序列、空闲随机单帧微表情、八向视线、可选养成模拟、版本化跳跃复用和形象切换陪伴通知等
-通用陪伴行为。
+扩展序列、按动作目标去重且可真实触发的互动菜单、空闲随机单帧微表情、八向视线、
+可选养成模拟、版本化跳跃复用和形象切换陪伴通知等通用陪伴行为。
 
 测试在 Qt 的离屏平台中创建真实 PetWindow，但不显示到用户桌面、不写配置文件，
 也不启动系统托盘。重点检查透明区域不会形成完整矩形点击区、Live2D 根运动及画布
@@ -456,6 +456,103 @@ def test_manual_emotion_reuses_only_approved_base_states() -> None:
     assert window.state is PetState.CURIOUS
     assert window.interaction_timer.interval() == 1700
     assert window.trigger_manual_emotion("shell", 1700) is False
+    window.close()
+    window.deleteLater()
+    app.processEvents()
+
+
+def test_interaction_menu_deduplicates_targets_and_triggers_declared_actions() -> None:
+    """菜单按真实目标去重，且每个保留项都触发自己的序列或合法基础状态。"""
+
+    app, window = _create_window()
+    frame = window._pixmaps[PetState.HAPPY][0]
+    window._extension_animations = {
+        "hug": [frame, frame],
+        "write": [frame, frame],
+        "hidden_expression": [frame, frame],
+    }
+    window._extension_animation_config = {
+        "hug": {
+            "menu_label": "抱抱小熊",
+            "base_state": "idle",
+            "frame_duration_ms": 120,
+        },
+        "write": {
+            "menu_label": "认真写字",
+            "base_state": "idle",
+            "frame_duration_ms": 120,
+        },
+        "hidden_expression": {
+            "base_state": "idle",
+            "frame_duration_ms": 120,
+        },
+    }
+    window._companion_config = {
+        "signature_action": {
+            "enabled": True,
+            "label": "抱抱小熊",
+            "sequence": "hug",
+            "state": "happy",
+        },
+        "manual_actions": [
+            {
+                "label": "重复抱熊",
+                "sequence": "hug",
+                "state": "happy",
+            },
+            {
+                "label": "重复写字",
+                "sequence": "write",
+                "state": "idle",
+            },
+            {
+                "label": "隐藏六连表情",
+                "sequence": "hidden_expression",
+                "state": "idle",
+            },
+            {
+                "label": "好奇看看",
+                "state": "curious",
+                "duration_ms": 1700,
+            },
+            {
+                "label": "无效空动作",
+                "sequence": "missing",
+                "state": "idle",
+            },
+        ],
+    }
+
+    menu = window._build_context_menu()
+    interaction_menu = next(
+        action.menu() for action in menu.actions() if action.text() == "互动动作"
+    )
+    assert interaction_menu is not None
+    actions = interaction_menu.actions()
+    assert [action.text() for action in actions] == [
+        "打个招呼",
+        "自拍一下",
+        "抱抱小熊",
+        "认真写字",
+        "隐藏六连表情",
+        "好奇看看",
+    ]
+
+    by_label = {action.text(): action for action in actions}
+    by_label["抱抱小熊"].trigger()
+    assert window._extension_active_name == "hug"
+    window._clear_extension_animation()
+    by_label["认真写字"].trigger()
+    assert window._extension_active_name == "write"
+    window._clear_extension_animation()
+    by_label["隐藏六连表情"].trigger()
+    assert window._extension_active_name == "hidden_expression"
+    window._clear_extension_animation()
+    by_label["好奇看看"].trigger()
+    assert window.state is PetState.CURIOUS
+    assert window.interaction_timer.interval() == 1700
+
+    menu.deleteLater()
     window.close()
     window.deleteLater()
     app.processEvents()

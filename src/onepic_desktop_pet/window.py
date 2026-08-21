@@ -13,8 +13,9 @@
 - 支持头部摸动、脸部/身体/相机分区点击、连续戳击、悬停注视和拖拽后表情；
 - 通过与角色素材解耦的矢量图层增强开心、害羞、惊讶、生气、困倦、疑惑、自拍和拖拽反馈；
 - 支持带换向死区和近目标减速的追逐/抱住鼠标、只统计活跃度的陪打字、专注计时庆祝和角色招牌动作；
-- 支持配置化多帧扩展动作、空闲随机单帧微表情、可切换走路样式与待机八向视线，
-  并保证微表情和视线不覆盖走路、互动或扩展序列；
+- 支持配置化多帧扩展动作、按真实动作目标去重的右键菜单、空闲随机单帧微表情、
+  可切换走路样式与待机八向视线；手动动作优先播放声明的扩展序列，并保证微表情
+  和视线不覆盖走路、互动或扩展序列；
 - 支持纯本地动作台词池、防重复随机文字气泡和按宠物保存的用户自定义台词；
 - 允许应用层挂接独立智能陪伴控制器，把档案、聊天、工具和小游戏菜单接入窗口，
   双击优先打开不自动联网的快捷聊天页；控制器不可用时安全回退到本地互动；
@@ -2935,6 +2936,19 @@ class PetWindow(QWidget):
         )
         return True
 
+    def trigger_declared_manual_action(
+        self,
+        sequence_name: object,
+        state_name: object,
+        duration_ms: int = 1800,
+    ) -> bool:
+        """优先播放清单声明的扩展序列，不可用时降级到合法基础情绪。"""
+
+        sequence = str(sequence_name).strip()
+        if sequence and self.trigger_extension_action(sequence):
+            return True
+        return self.trigger_manual_emotion(state_name, duration_ms)
+
     def _show_emotion(
         self,
         state: PetState,
@@ -3424,7 +3438,7 @@ class PetWindow(QWidget):
                 self._schedule(self.behavior.initial_idle())
 
     def _build_context_menu(self) -> QMenu:
-        """构建宠物窗口的右键菜单。"""
+        """构建按标签和真实动作目标去重、且每项均可执行的右键菜单。"""
 
         menu = QMenu(self)
         pause_action = QAction("恢复跑动" if self.paused else "暂停跑动", self)
@@ -3439,24 +3453,40 @@ class PetWindow(QWidget):
         selfie_action = QAction("自拍一下", self)
         selfie_action.triggered.connect(self.trigger_selfie)
         actions_menu.addAction(selfie_action)
+        shown_action_labels = {"打个招呼", "自拍一下"}
+        shown_action_targets = {"builtin:interaction", "builtin:selfie"}
         signature = self._companion_section("signature_action")
         signature_sequence = ""
         if signature.get("enabled", False):
             signature_sequence = str(signature.get("sequence", "")).strip()
-            signature_action = QAction(
-                str(signature.get("label") or "招牌动作"),
-                self,
+            signature_label = str(signature.get("label") or "招牌动作").strip()
+            signature_state = str(signature.get("state", "wave")).strip().lower()
+            signature_target = (
+                f"extension:{signature_sequence}"
+                if signature_sequence in self._extension_animations
+                else f"state:{signature_state or 'wave'}"
             )
-            signature_action.triggered.connect(
-                lambda _checked=False: self.trigger_signature_action()
-            )
-            actions_menu.addAction(signature_action)
+            if (
+                signature_label
+                and signature_label not in shown_action_labels
+                and signature_target not in shown_action_targets
+            ):
+                signature_action = QAction(signature_label, self)
+                signature_action.triggered.connect(
+                    lambda _checked=False: self.trigger_signature_action()
+                )
+                actions_menu.addAction(signature_action)
+                shown_action_labels.add(signature_label)
+                shown_action_targets.add(signature_target)
         for name, config in self._extension_animation_config.items():
-            if name == signature_sequence:
-                continue
             raw_menu_label = config.get("menu_label")
             menu_label = str(raw_menu_label).strip() if raw_menu_label else ""
-            if not menu_label:
+            target = f"extension:{name}"
+            if (
+                not menu_label
+                or menu_label in shown_action_labels
+                or target in shown_action_targets
+            ):
                 continue
             extension_action = QAction(menu_label, self)
             extension_action.triggered.connect(
@@ -3465,23 +3495,54 @@ class PetWindow(QWidget):
                 )
             )
             actions_menu.addAction(extension_action)
+            shown_action_labels.add(menu_label)
+            shown_action_targets.add(target)
         manual_actions = self._companion_config.get("manual_actions", [])
         if isinstance(manual_actions, list):
             for raw_action in manual_actions:
                 if not isinstance(raw_action, dict):
                     continue
-                label = str(raw_action.get("label", "")).strip()
+                raw_label = raw_action.get("label")
+                label = str(raw_label).strip() if raw_label else ""
+                sequence_name = str(raw_action.get("sequence", "")).strip()
                 state_name = str(raw_action.get("state", "")).strip().lower()
-                if not label or not state_name:
+                if sequence_name in self._extension_animations:
+                    target = f"extension:{sequence_name}"
+                elif state_name in {
+                    PetState.WAVE.value,
+                    PetState.HAPPY.value,
+                    PetState.SHY.value,
+                    PetState.SURPRISED.value,
+                    PetState.ANNOYED.value,
+                    PetState.SLEEPY.value,
+                    PetState.CURIOUS.value,
+                }:
+                    target = f"state:{state_name}"
+                else:
+                    continue
+                if (
+                    not label
+                    or label in shown_action_labels
+                    or target in shown_action_targets
+                ):
                     continue
                 duration_ms = int(raw_action.get("duration_ms", 1800))
                 manual_action = QAction(label, self)
                 manual_action.triggered.connect(
-                    lambda _checked=False, value=state_name, duration=duration_ms: (
-                        self.trigger_manual_emotion(value, duration)
+                    lambda _checked=False,
+                    sequence=sequence_name,
+                    state=state_name,
+                    duration=duration_ms: (
+                        self.trigger_declared_manual_action(
+                            sequence,
+                            state,
+                            duration,
+                        )
                     )
                 )
                 actions_menu.addAction(manual_action)
+                shown_action_labels.add(label)
+                shown_action_targets.add(target)
         if self._dialogue_config.get("enabled", False):
             dialogue_menu = QMenu("聊天词", menu)
             menu.addMenu(dialogue_menu)
