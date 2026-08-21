@@ -11,8 +11,11 @@ from PIL import Image
 
 from onepic_desktop_pet.workflow import (
     WorkflowError,
+    bind_legacy_approval_hashes,
     custom_pet_is_approved,
+    migrate_legacy_workflow,
     require_character_approved,
+    walk_is_approved,
 )
 from tools import onepic_workflow
 
@@ -136,3 +139,100 @@ def test_changed_candidate_and_rejected_character_cannot_pass_gate(
     assert state["character"]["status"] == "rejected"
     assert state["character"]["user_confirmed"] is False
     assert state["walk"]["status"] == "not_generated"
+
+
+def test_confirmed_directional_interaction_can_replace_walk_gate(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    """静止鼠标跟随桌宠确认互动后不应被不存在的走路预览阻塞。"""
+
+    user_root = _configure_private_root(monkeypatch, tmp_path)
+    source = tmp_path / "source.png"
+    candidate = tmp_path / "candidate.png"
+    preview = tmp_path / "mouse-follow.gif"
+    _save_image(source, (230, 220, 210, 255))
+    _save_image(candidate, (100, 90, 80, 255))
+    Image.new("RGB", (48, 64), (30, 40, 50)).save(preview, "GIF")
+
+    onepic_workflow.register_source(source)
+    onepic_workflow.register_character_candidate(candidate, ["原视频人物"])
+    onepic_workflow.approve_character(True)
+    assert custom_pet_is_approved(user_root / "workflow.json") is False
+
+    state = onepic_workflow.approve_interaction(
+        True,
+        mode="directional_original_video_32",
+        preview_path=preview,
+    )
+
+    assert state["interaction"]["status"] == "approved"
+    assert state["interaction"]["user_confirmed"] is True
+    assert state["walk"]["status"] == "not_generated"
+    assert custom_pet_is_approved(user_root / "workflow.json") is True
+
+
+def test_legacy_workflow_migrates_per_pet_and_binds_preview_hash(
+    tmp_path,
+) -> None:
+    """旧全局审批应保留备份、迁入指定宠物，并把确认绑定到哈希。"""
+
+    user_root = tmp_path / "user_assets"
+    user_root.mkdir()
+    legacy = {
+        "version": 1,
+        "character": {
+            "status": "approved",
+            "user_confirmed": True,
+            "candidate_sha256": "a" * 64,
+            "approved_candidate_sha256": "a" * 64,
+        },
+        "walk": {"status": "approved"},
+    }
+    (user_root / "workflow.json").write_text(
+        __import__("json").dumps(legacy),
+        encoding="utf-8",
+    )
+    destination, backup = migrate_legacy_workflow(
+        user_root,
+        "legacy-pet",
+        preview_sha256="b" * 64,
+        walk_asset_sha256="c" * 64,
+    )
+
+    assert destination == user_root / "pets" / "legacy-pet" / "workflow.json"
+    assert backup.is_file()
+    assert custom_pet_is_approved(destination)
+    migrated = __import__("json").loads(destination.read_text(encoding="utf-8"))
+    assert migrated["walk"]["preview_sha256"] == "b" * 64
+    assert migrated["walk"]["asset_sha256"] == "c" * 64
+    assert migrated["walk"]["approved_asset_sha256"] == "c" * 64
+    assert migrated["walk"]["asset_binding_kind"] == "walk_frame_bundle"
+    pointer = __import__("json").loads(
+        (user_root / "workflow.json").read_text(encoding="utf-8")
+    )
+    assert set(pointer) == {
+        "version",
+        "active_pet_id",
+        "workflow",
+        "migrated_at",
+    }
+
+
+def test_changed_walk_asset_hash_invalidates_old_confirmation() -> None:
+    """走路素材束哈希变化后旧确认不能继续通过。"""
+
+    state = bind_legacy_approval_hashes(
+        {
+            "character": {
+                "status": "approved",
+                "user_confirmed": True,
+                "candidate_sha256": "a" * 64,
+                "approved_candidate_sha256": "a" * 64,
+            },
+            "walk": {"status": "approved"},
+        },
+        preview_sha256="b" * 64,
+    )
+    state["walk"]["asset_sha256"] = "c" * 64
+    assert not walk_is_approved(state)

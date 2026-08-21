@@ -1,11 +1,12 @@
 """
-本模块测试桌面宠物纯逻辑行为模型的状态选择与屏幕边界处理。
+本模块测试桌面宠物纯逻辑行为模型的状态选择、养成需求适配与屏幕边界处理。
 
 测试输入为固定配置、伪随机源和坐标边界，输出为可重复断言的状态及位置。
 测试不创建真实窗口、不读写用户文件，也不访问网络。
 """
 
 from onepic_desktop_pet.behavior import BehaviorModel, PetMood, PetState
+from onepic_desktop_pet.care import PetCareState
 from onepic_desktop_pet.config import PetSettings
 
 
@@ -66,3 +67,18 @@ def test_mood_reacts_to_affection_repeated_pokes_and_sleep() -> None:
 
     mood.pass_time(PetState.SLEEP)
     assert (mood.affinity, mood.energy, mood.boredom) == (53, 59, 19)
+
+
+def test_critical_vitality_requests_existing_sleep_state() -> None:
+    """养成层不新增动画状态，极低活力直接复用现有睡眠状态。"""
+
+    settings = PetSettings(action_min_ms=2000, action_max_ms=2000)
+    model = BehaviorModel(settings, ChoiceRandom(0))
+
+    decision = model.next_autonomous_state(
+        PetState.IDLE,
+        care=PetCareState(vitality=10),
+    )
+
+    assert decision.state is PetState.SLEEP
+    assert decision.duration_ms == 2000

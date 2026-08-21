@@ -1,30 +1,40 @@
 ﻿param(
-    [switch]$IncludeUserAssets
+    [switch]$IncludeUserAssets,
+    [string]$PackageUserAssetsRoot = ""
 )
 
 $ErrorActionPreference = "Stop"
+. "$PSScriptRoot\utf8.ps1"
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $pyinstaller = Join-Path $projectRoot ".venv\Scripts\pyinstaller.exe"
-if (-not (Test-Path $pyinstaller)) {
+if (-not (Test-Path -LiteralPath $pyinstaller)) {
     throw "尚未安装构建环境，请先运行 scripts\setup_environment.ps1。"
 }
 Set-Location $projectRoot
+
 if ($IncludeUserAssets) {
-    if (-not (Test-Path ".\user_assets\workflow.json")) {
-        throw "没有私有制作流程状态，不能打包用户素材。"
+    if (-not $PackageUserAssetsRoot) {
+        $PackageUserAssetsRoot = Join-Path $projectRoot "user_assets"
     }
-    if (-not (Test-Path ".\user_assets\pet\manifest.json")) {
-        throw "没有私有宠物素材，不能执行个人版本打包。"
+    $resolvedPackageRoot = (Resolve-Path -LiteralPath $PackageUserAssetsRoot).Path
+    if (-not (Test-Path -LiteralPath (Join-Path $resolvedPackageRoot "active-pet.json"))) {
+        throw "打包素材缺少 active-pet.json。"
     }
-    & ".venv\Scripts\python.exe" ".\tools\onepic_workflow.py" check-package
-    if ($LASTEXITCODE -ne 0) {
-        throw "私有角色或走路尚未验收，已停止打包。"
+    if (-not (Test-Path -LiteralPath (Join-Path $resolvedPackageRoot "pet\manifest.json"))) {
+        throw "打包素材缺少 pet\manifest.json。"
     }
     $env:ONEPIC_INCLUDE_USER_ASSETS = "1"
+    $env:ONEPIC_PACKAGE_USER_ROOT = $resolvedPackageRoot
+    if (Test-Path -LiteralPath (Join-Path $resolvedPackageRoot "selfie.png")) {
+        $env:ONEPIC_INCLUDE_SELFIE_ASSET = "1"
+    } else {
+        $env:ONEPIC_INCLUDE_SELFIE_ASSET = "0"
+    }
 } else {
     $env:ONEPIC_INCLUDE_USER_ASSETS = "0"
+    Remove-Item Env:ONEPIC_PACKAGE_USER_ROOT -ErrorAction SilentlyContinue
+    $env:ONEPIC_INCLUDE_SELFIE_ASSET = "0"
 }
+
 & $pyinstaller --noconfirm --clean OnePicDesktopPet.spec
 exit $LASTEXITCODE
-
-

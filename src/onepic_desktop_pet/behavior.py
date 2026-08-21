@@ -4,7 +4,7 @@
 职责范围：
 - 定义待机、跑步、坐下、睡觉、互动表情和拖动状态；
 - 维护亲密度、精力与无聊度三个轻量情绪数值；
-- 根据是否允许跑动选择下一生活状态及持续时间；
+- 根据是否允许跑动及可选养成需求选择下一生活状态及持续时间；
 - 计算到达屏幕边界后的新位置和行走方向。
 
 Agent 快速定位：
@@ -22,6 +22,7 @@ import random
 from dataclasses import dataclass
 from enum import Enum
 
+from .care import PetCareState
 from .config import PetSettings
 
 
@@ -130,8 +131,9 @@ class BehaviorModel:
         self,
         current: PetState,
         allow_walk: bool = True,
+        care: PetCareState | None = None,
     ) -> StateDecision:
-        """按当前状态和跑动开关选择下一生活状态及持续时间。"""
+        """按当前状态、跑动开关和可选养成需求选择下一生活状态。"""
 
         if current is PetState.WALK:
             state = self.random.choices(
@@ -142,12 +144,38 @@ class BehaviorModel:
             return self._action_decision(state)
         if current is not PetState.IDLE:
             return self.initial_idle()
+        if care is not None and care.vitality <= 15:
+            return self._action_decision(PetState.SLEEP)
         if allow_walk:
-            states = (PetState.WALK, PetState.SIT, PetState.SELFIE)
-            weights = (0.56, 0.27, 0.17)
+            if care is None:
+                states = (PetState.WALK, PetState.SIT, PetState.SELFIE)
+                weights = (0.56, 0.27, 0.17)
+            else:
+                influence = care.influence()
+                states = (
+                    PetState.WALK,
+                    PetState.SIT,
+                    PetState.SELFIE,
+                    PetState.SLEEP,
+                )
+                weights = (
+                    0.56 * (1.0 - 0.80 * influence.physical_pressure),
+                    0.27 + 0.22 * influence.physical_pressure,
+                    0.17 + 0.10 * influence.social_pressure,
+                    0.30 * influence.rest_pressure,
+                )
         else:
             states = (PetState.IDLE, PetState.SIT, PetState.SELFIE, PetState.SLEEP)
-            weights = (0.32, 0.30, 0.23, 0.15)
+            if care is None:
+                weights = (0.32, 0.30, 0.23, 0.15)
+            else:
+                influence = care.influence()
+                weights = (
+                    0.32 * (1.0 - 0.45 * influence.physical_pressure),
+                    0.30 + 0.16 * influence.physical_pressure,
+                    0.23 + 0.10 * influence.social_pressure,
+                    0.15 + 0.35 * influence.rest_pressure,
+                )
         state = self.random.choices(states, weights=weights, k=1)[0]
         return self._action_decision(state)
 
