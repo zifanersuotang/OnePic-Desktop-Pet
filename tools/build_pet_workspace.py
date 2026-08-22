@@ -19,7 +19,9 @@
 - 校验并装配同一 Cubism 实例中的 RGBA 绑定配件清单及双耳鼻中轴约束（兼容旧常驻层）；
 - 校验并写入每帧重施的 Live2D 固定外观参数，避免水印或造型被表情重置；
 - 构建失败时尽力归档 staging；Windows 临时占用不得遮蔽原始素材诊断；
-- 只有角色与走路门禁均通过时才允许激活到 `user_assets/pet`；
+- 只有角色与走路/替代互动门禁均通过时才允许激活到 `user_assets/pet`；
+- 对批准的静止/载具替代互动生成 `stationary` 占位序列，并为每次 runtime、QA
+  和 latest-build 写入同一 build ID 与当前输入指纹；
 - 激活前备份上一只桌宠，只复制运行帧和一张本地自拍成片。
 
 本工具不生成角色图片、不访问网络、不复制原视频，也不替代用户的两次视觉确认。
@@ -55,21 +57,36 @@ from onepic_desktop_pet.live2d_profile import (
     normalize_live2d_persistent_parameters,
     normalize_live2d_state_map,
 )
-from onepic_desktop_pet.workflow import require_custom_pet_approved
+from onepic_desktop_pet.workflow import (
+    load_workflow,
+    require_custom_pet_approved,
+)
 try:
     from .pet_workspace import (
         ACTION_NAMES,
+        inspect_runtime_build_attestation,
+        interaction_fallback_is_allowed,
         load_config,
+        review_visual_evidence_sha256,
+        runtime_asset_bundle_sha256,
+        validate_required_touch_transitions,
         validate_workspace,
         validate_workflow_bindings,
+        workspace_build_input_evidence,
         workspace_path,
     )
 except ImportError:
     from pet_workspace import (
         ACTION_NAMES,
+        inspect_runtime_build_attestation,
+        interaction_fallback_is_allowed,
         load_config,
+        review_visual_evidence_sha256,
+        runtime_asset_bundle_sha256,
+        validate_required_touch_transitions,
         validate_workspace,
         validate_workflow_bindings,
+        workspace_build_input_evidence,
         workspace_path,
     )
 
@@ -1456,7 +1473,10 @@ def stage_hybrid_runtime(
     return manifest_config, qa
 
 
-def assemble_workspace(workspace: Path) -> tuple[Path, dict[str, Any]]:
+def _assemble_workspace_impl(
+    workspace: Path,
+    build_id: str,
+) -> tuple[Path, dict[str, Any]]:
     """在 staging 中按声明式配方生成、验证并事务式提交运行资源。"""
 
     validation = validate_workspace(workspace)
@@ -1465,12 +1485,20 @@ def assemble_workspace(workspace: Path) -> tuple[Path, dict[str, Any]]:
         raise ValueError(f"工作区素材未通过检查：\n{details}")
     workflow = workspace / "workflow.json"
     require_custom_pet_approved(workflow)
+    workflow_state = load_workflow(workflow)
     binding_failures = validate_workflow_bindings(workspace)
     if binding_failures:
         raise ValueError(
             "审批与当前素材不一致：\n"
             + "\n".join(f"- {failure}" for failure in binding_failures)
         )
+    touch_failures = validate_required_touch_transitions(workspace)
+    if touch_failures:
+        raise ValueError(
+            "摸头过渡帧派生证据无效：\n"
+            + "\n".join(f"- {failure}" for failure in touch_failures)
+        )
+    build_input_evidence = workspace_build_input_evidence(workspace)
 
     config = load_config(workspace)
     recipe_path = PROJECT_ROOT / str(config["animation_recipe"])
@@ -1518,6 +1546,13 @@ def assemble_workspace(workspace: Path) -> tuple[Path, dict[str, Any]]:
             for name in ACTION_NAMES
         },
     }
+    walk_files = [
+        walk_root / f"walk_{index:02d}.png" for index in range(1, 9)
+    ]
+    interaction_fallback = interaction_fallback_is_allowed(
+        config,
+        workflow_state,
+    )
     raw_state_fallbacks = config.get("state_fallbacks", {})
     if not isinstance(raw_state_fallbacks, dict):
         raise ValueError("state_fallbacks 必须是 JSON 对象")
@@ -1547,10 +1582,15 @@ def assemble_workspace(workspace: Path) -> tuple[Path, dict[str, Any]]:
         )
         if state_source in source_poses and fallback_source in source_poses:
             source_poses[state_source] = source_poses[fallback_source]
-    walk_frames = [
-        load_rgba(walk_root / f"walk_{index:02d}.png")
-        for index in range(1, 9)
-    ]
+    if interaction_fallback:
+        stationary_frame = normalize_pose(
+            source_poses["stand"],
+            role_heights["standing"],
+            canvas_size=canvas_size,
+        )
+        walk_frames = [stationary_frame.copy() for _index in range(8)]
+    else:
+        walk_frames = [load_rgba(path) for path in walk_files]
     if any(frame.size != canvas_size for frame in walk_frames):
         raise ValueError(f"走路帧必须已经规范为运行画布：{canvas_size}")
 
@@ -1597,7 +1637,6 @@ def assemble_workspace(workspace: Path) -> tuple[Path, dict[str, Any]]:
     else:
         raise ValueError(f"未知 visual_mass.mode：{visual_mass_mode}")
 
-    build_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     build_stage = workspace / "staging" / build_id
     runtime_stage = build_stage / "runtime"
     review_stage = build_stage / "review"
@@ -1797,11 +1836,25 @@ def assemble_workspace(workspace: Path) -> tuple[Path, dict[str, Any]]:
                 raise ValueError(f"休息提醒音效不存在或路径越界：{relative}")
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, destination)
+        runtime_asset_fingerprint = runtime_asset_bundle_sha256(runtime_stage)
         manifest: dict[str, Any] = {
             "schema_version": 2,
             "pet_id": config["pet_id"],
+            "build_id": build_id,
+            "build_input_schema_version": build_input_evidence["schema_version"],
+            "build_input_fingerprint": build_input_evidence["fingerprint"],
+            "application_fingerprint": build_input_evidence[
+                "application_fingerprint"
+            ],
+            "runtime_asset_fingerprint": runtime_asset_fingerprint,
             "display_name": config["display_name"],
             "pet_mode": config.get("pet_mode", "full-body"),
+            "stationary": interaction_fallback,
+            "motion_source": (
+                "approved_interaction_fallback"
+                if interaction_fallback
+                else "eight_phase_walk"
+            ),
             "rendering_mode": str(config.get("rendering_mode", "sprite")),
             "recommended_display_height": config["recommended_display_height"],
             "canvas_size": list(canvas_size),
@@ -1949,9 +2002,19 @@ def assemble_workspace(workspace: Path) -> tuple[Path, dict[str, Any]]:
             canvas_size=canvas_size,
             duration=touch_preview_durations,
         )
-        walk_report = build_walk_quality_report(
-            runtime_walk_frames,
-            dict(config["walk_qa"]),
+        review_visual_fingerprint = review_visual_evidence_sha256(review_stage)
+        walk_report = (
+            {
+                "status": "passed",
+                "failures": [],
+                "mode": "approved_interaction_static_fallback",
+                "frame_count": 8,
+            }
+            if interaction_fallback
+            else build_walk_quality_report(
+                runtime_walk_frames,
+                dict(config["walk_qa"]),
+            )
         )
         report = build_quality_report(
             manifest,
@@ -1974,6 +2037,15 @@ def assemble_workspace(workspace: Path) -> tuple[Path, dict[str, Any]]:
                 "total_asset_frame_count": manifest["total_asset_frame_count"],
                 "recipe": str(config["animation_recipe"]),
                 "build_id": build_id,
+                "build_input_schema_version": build_input_evidence[
+                    "schema_version"
+                ],
+                "build_input_fingerprint": build_input_evidence["fingerprint"],
+                "application_fingerprint": build_input_evidence[
+                    "application_fingerprint"
+                ],
+                "runtime_asset_fingerprint": runtime_asset_fingerprint,
+                "review_visual_fingerprint": review_visual_fingerprint,
                 "hybrid_runtime_qa": hybrid_qa,
                 "extension_animations_qa": extension_qa,
                 "directional_mouse_follow_qa": directional_qa,
@@ -2008,7 +2080,7 @@ def assemble_workspace(workspace: Path) -> tuple[Path, dict[str, Any]]:
         if report["status"] != "passed":
             details = "\n".join(f"- {item}" for item in report["failures"])
             raise ValueError(f"运行素材自动检查未通过：\n{details}")
-    except Exception:
+    except Exception as exc:
         failed_root = workspace / "failed-builds"
         failed_root.mkdir(parents=True, exist_ok=True)
         failed = failed_root / build_id
@@ -2025,6 +2097,29 @@ def assemble_workspace(workspace: Path) -> tuple[Path, dict[str, Any]]:
                     f"error: {archive_error}\n",
                     encoding="utf-8",
                 )
+        review_root.mkdir(parents=True, exist_ok=True)
+        failure_report = {
+            "schema_version": 1,
+            "pet_id": config["pet_id"],
+            "build_id": build_id,
+            "build_input_schema_version": build_input_evidence["schema_version"],
+            "build_input_fingerprint": build_input_evidence["fingerprint"],
+            "application_fingerprint": build_input_evidence[
+                "application_fingerprint"
+            ],
+            "failed_at": datetime.now(UTC).isoformat(timespec="seconds"),
+            "error_type": type(exc).__name__,
+            "error": str(exc),
+            "failed_build": (
+                failed.relative_to(workspace).as_posix()
+                if failed.exists()
+                else build_stage.relative_to(workspace).as_posix()
+            ),
+        }
+        (review_root / "latest-failure.json").write_text(
+            json.dumps(failure_report, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
         raise
 
     if runtime_root.exists():
@@ -2048,8 +2143,20 @@ def assemble_workspace(workspace: Path) -> tuple[Path, dict[str, Any]]:
     (review_root / "latest-build.json").write_text(
         json.dumps(
             {
+                "pet_id": config["pet_id"],
                 "build_id": build_id,
                 "path": review_build.relative_to(workspace).as_posix(),
+                "build_input_schema_version": build_input_evidence[
+                    "schema_version"
+                ],
+                "build_input_fingerprint": build_input_evidence["fingerprint"],
+                "application_fingerprint": build_input_evidence[
+                    "application_fingerprint"
+                ],
+                "runtime_asset_fingerprint": runtime_asset_fingerprint,
+                "review_visual_fingerprint": review_visual_fingerprint,
+                "runtime_manifest_sha256": _sha256(runtime_root / "manifest.json"),
+                "assets_qa_sha256": _sha256(review_build / "assets-qa.json"),
             },
             ensure_ascii=False,
             indent=2,
@@ -2057,9 +2164,69 @@ def assemble_workspace(workspace: Path) -> tuple[Path, dict[str, Any]]:
         + "\n",
         encoding="utf-8",
     )
+    latest_failure = review_root / "latest-failure.json"
+    if latest_failure.is_file():
+        latest_failure.unlink()
     if build_stage.exists():
         build_stage.rmdir()
     return runtime_root, report
+
+
+def assemble_workspace(workspace: Path) -> tuple[Path, dict[str, Any]]:
+    """统一记录所有构建失败，包括 staging 建立前的配方与输入异常。"""
+
+    build_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    try:
+        return _assemble_workspace_impl(workspace, build_id)
+    except Exception as exc:
+        try:
+            config = load_config(workspace)
+            review_root = workspace / str(config.get("review_directory", "review"))
+            pet_id = str(config.get("pet_id", workspace.name))
+        except Exception:
+            review_root = workspace / "review"
+            pet_id = workspace.name
+        review_root.mkdir(parents=True, exist_ok=True)
+        latest_failure = review_root / "latest-failure.json"
+        existing: dict[str, Any] = {}
+        if latest_failure.is_file():
+            try:
+                raw = json.loads(latest_failure.read_text(encoding="utf-8-sig"))
+                if isinstance(raw, dict):
+                    existing = raw
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                existing = {}
+        if existing.get("build_id") != build_id:
+            try:
+                evidence = workspace_build_input_evidence(workspace)
+            except Exception:
+                evidence = {}
+            failed_path = workspace / "failed-builds" / build_id
+            if not failed_path.exists():
+                failed_path = workspace / "staging" / build_id
+            failure_report = {
+                "schema_version": 1,
+                "pet_id": pet_id,
+                "build_id": build_id,
+                "build_input_schema_version": evidence.get("schema_version"),
+                "build_input_fingerprint": evidence.get("fingerprint"),
+                "application_fingerprint": evidence.get(
+                    "application_fingerprint"
+                ),
+                "failed_at": datetime.now(UTC).isoformat(timespec="seconds"),
+                "error_type": type(exc).__name__,
+                "error": str(exc),
+                "failed_build": (
+                    failed_path.relative_to(workspace).as_posix()
+                    if failed_path.exists()
+                    else None
+                ),
+            }
+            latest_failure.write_text(
+                json.dumps(failure_report, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+        raise
 
 
 def activate_workspace(workspace: Path, runtime_root: Path) -> dict[str, str | None]:
@@ -2067,6 +2234,26 @@ def activate_workspace(workspace: Path, runtime_root: Path) -> dict[str, str | N
 
     config = load_config(workspace)
     require_custom_pet_approved(workspace / "workflow.json")
+    binding_failures = validate_workflow_bindings(workspace)
+    if binding_failures:
+        raise ValueError(
+            "当前工作流来源或审批绑定已失效，拒绝激活：\n"
+            + "\n".join(f"- {item}" for item in binding_failures)
+        )
+    expected_runtime_root = (
+        workspace / str(config["runtime_directory"])
+    ).resolve()
+    if runtime_root.resolve() != expected_runtime_root:
+        raise ValueError("只允许激活当前工作区配置声明的 runtime 目录")
+    attestation = inspect_runtime_build_attestation(workspace)
+    if attestation.get("status") != "passed":
+        details = "\n".join(
+            f"- {item}" for item in attestation.get("failures", [])
+        )
+        raise ValueError(
+            "当前 runtime 构建取证未通过，拒绝激活"
+            + (f"：\n{details}" if details else "")
+        )
     qa_path = workspace / str(config["review_directory"]) / "assets-qa.json"
     if not qa_path.is_file():
         raise FileNotFoundError("缺少最新 assets-qa.json，拒绝激活")

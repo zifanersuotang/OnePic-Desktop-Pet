@@ -4,7 +4,9 @@
 职责范围：
 - 将审批状态保存到 `user_assets/pets/<pet-id>/workflow.json`；
 - 全局只读取 `active-pet.json`（兼容旧版指针文件）以定位活动宠物；
-- 校验角色、走路或替代互动的确认结果仍绑定当前素材哈希；
+- 校验角色、走路或替代互动的确认结果仍绑定当前素材哈希；替代互动同时绑定
+  提交时的标准角色，避免换角色后沿用旧预览；
+- 对嵌套审批记录类型异常采取 fail-closed，不让损坏结构冒充已批准；
 - 为旧版全局 workflow 提供显式、可审计、保留备份的迁移函数，并把走路审批绑定到真实八帧素材束；
 - 使用 UTF-8 和原子替换保存 JSON。
 
@@ -109,6 +111,8 @@ def character_is_approved(state: dict[str, Any]) -> bool:
     """校验标准角色确认与候选素材哈希仍然一致。"""
 
     character = state.get("character", {})
+    if not isinstance(character, dict):
+        return False
     candidate_hash = character.get("candidate_sha256")
     return bool(
         character.get("status") == "approved"
@@ -122,6 +126,8 @@ def walk_is_approved(state: dict[str, Any]) -> bool:
     """校验走路确认与提交时的帧束或预览哈希仍然一致。"""
 
     walk = state.get("walk", {})
+    if not isinstance(walk, dict):
+        return False
     asset_hash = walk.get("asset_sha256") or walk.get("preview_sha256")
     return bool(
         walk.get("status") == "approved"
@@ -132,16 +138,24 @@ def walk_is_approved(state: dict[str, Any]) -> bool:
 
 
 def interaction_is_approved(state: dict[str, Any]) -> bool:
-    """校验替代互动确认与预览素材哈希仍然一致。"""
+    """校验替代互动确认与预览、标准角色哈希仍然一致。"""
 
     interaction = state.get("interaction", {})
+    character = state.get("character", {})
+    if not isinstance(interaction, dict) or not isinstance(character, dict):
+        return False
     preview_hash = interaction.get("preview_sha256")
+    character_hash = character.get("candidate_sha256")
     return bool(
         interaction.get("status") == "approved"
         and interaction.get("user_confirmed") is True
         and interaction.get("mode")
+        and interaction.get("approved_mode") == interaction.get("mode")
         and preview_hash
         and interaction.get("approved_asset_sha256") == preview_hash
+        and character_hash
+        and interaction.get("character_sha256") == character_hash
+        and interaction.get("approved_character_sha256") == character_hash
     )
 
 
@@ -211,9 +225,19 @@ def bind_legacy_approval_hashes(
     interaction = migrated.get("interaction", {})
     if interaction.get("status") == "approved":
         bound = interaction.get("preview_sha256") or interaction_sha256
-        if bound:
+        character = migrated.get("character", {})
+        character_hash = (
+            character.get("candidate_sha256")
+            if isinstance(character, dict)
+            else None
+        )
+        mode = interaction.get("mode")
+        if bound and character_hash and mode:
             interaction["preview_sha256"] = bound
             interaction["approved_asset_sha256"] = bound
+            interaction["character_sha256"] = character_hash
+            interaction["approved_character_sha256"] = character_hash
+            interaction["approved_mode"] = mode
         else:
             interaction["status"] = "legacy_unbound"
             interaction["user_confirmed"] = False

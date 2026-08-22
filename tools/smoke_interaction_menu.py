@@ -2,12 +2,13 @@
 
 脚本从指定运行清单独立推导期望菜单，逐项弹出 ``互动动作`` 子菜单并通过
 ``QTest.mouseClick`` 点击。扩展动作必须进入对应序列，基础动作必须进入对应状态；
-报告与菜单截图用于发布审计，不访问网络，也不修改用户设置。
+报告记录实际 pet-id，并与菜单截图共同用于发布审计；不访问网络，也不修改用户设置。
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -20,6 +21,12 @@ from PySide6.QtWidgets import QApplication, QMenu
 from onepic_desktop_pet.behavior import PetState
 from onepic_desktop_pet.config import PetSettings
 from onepic_desktop_pet.window import PetWindow
+
+
+def _file_sha256(path: Path) -> str:
+    """计算被测 runtime manifest 的 SHA-256。"""
+
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 MANUAL_STATE_NAMES = {
@@ -272,7 +279,11 @@ def main() -> int:
         and args.capture.is_file()
     )
     report = {
+        "schema_version": 1,
         "status": "passed" if passed else "failed",
+        "pet_id": manifest.get("pet_id"),
+        "build_id": manifest.get("build_id"),
+        "runtime_manifest_sha256": _file_sha256(manifest_path),
         "manifest": str(manifest_path),
         "display_height": args.display_height,
         "capture": str(args.capture.resolve()),

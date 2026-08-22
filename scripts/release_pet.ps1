@@ -22,9 +22,25 @@ $savedSettingsRoot = $env:ONEPIC_SETTINGS_DIR
 $savedCompanionDataRoot = $env:ONEPIC_COMPANION_DATA_DIR
 $savedDemoAssets = $env:ONEPIC_USE_DEMO_ASSETS
 $savedQtPlatform = $env:QT_QPA_PLATFORM
+$savedUserRoot = $env:ONEPIC_USER_ROOT
+$savedPetManifest = $env:ONEPIC_PET_MANIFEST
+$savedPetCatalog = $env:ONEPIC_PET_CATALOG
+$savedBreakTestMode = $env:ONEPIC_BREAK_TEST_MODE
+$savedTestsPassed = $env:ONEPIC_TESTS_PASSED
+$savedIncludeUserAssets = $env:ONEPIC_INCLUDE_USER_ASSETS
+$savedPackageUserRoot = $env:ONEPIC_PACKAGE_USER_ROOT
+$savedIncludeSelfieAsset = $env:ONEPIC_INCLUDE_SELFIE_ASSET
 $releaseExitCode = 0
+$runId = "{0}-{1}" -f (Get-Date -Format "yyyyMMddTHHmmssfff"), $PID
+$testReport = Join-Path `
+    $projectRoot `
+    ".test-sandbox\release-smoke\$runId\unit-tests\report.json"
 
 try {
+Remove-Item Env:ONEPIC_USER_ROOT -ErrorAction SilentlyContinue
+Remove-Item Env:ONEPIC_PET_MANIFEST -ErrorAction SilentlyContinue
+Remove-Item Env:ONEPIC_PET_CATALOG -ErrorAction SilentlyContinue
+Remove-Item Env:ONEPIC_BREAK_TEST_MODE -ErrorAction SilentlyContinue
 $defaultSettingsPath = Join-Path $projectRoot "config\settings.json"
 $defaultSettingsData = Get-Content `
     -LiteralPath $defaultSettingsPath `
@@ -37,10 +53,17 @@ if ($null -ne $defaultSettingsData.movement_region) {
     throw "分享包不得预置制作者机器的活动区域坐标。"
 }
 
-& "$PSScriptRoot\build_pet.ps1" -PetId $PetId -Activate
+& $python ".\tools\pet_workspace.py" verify-runtime-review $PetId
+if ($LASTEXITCODE -ne 0) {
+    throw "当前 runtime 未绑定最终用户视觉验收，拒绝激活或发布。"
+}
+& "$PSScriptRoot\build_pet.ps1" `
+    -PetId $PetId `
+    -Activate `
+    -Existing `
+    -TestReportPath $testReport
 if ($LASTEXITCODE -ne 0) { throw "桌宠构建与激活失败。" }
 
-$runId = "{0}-{1}" -f (Get-Date -Format "yyyyMMddTHHmmssfff"), $PID
 $smokeSettings = Join-Path $projectRoot ".test-sandbox\release-smoke\$runId\source-settings"
 $smokeCompanionData = Join-Path $projectRoot ".test-sandbox\release-smoke\$runId\source-companion"
 $env:ONEPIC_SETTINGS_DIR = $smokeSettings
@@ -49,6 +72,7 @@ Remove-Item Env:ONEPIC_USE_DEMO_ASSETS -ErrorAction SilentlyContinue
 Remove-Item Env:QT_QPA_PLATFORM -ErrorAction SilentlyContinue
 
 $hybridPetWindowSmokePassed = $false
+$hybridPetWindowSmokeReport = $null
 $activeManifest = Join-Path $projectRoot "user_assets\pet\manifest.json"
 $activeManifestData = Get-Content -LiteralPath $activeManifest -Raw -Encoding UTF8 | ConvertFrom-Json
 $actionMenuDisplayHeight = 360
@@ -59,9 +83,10 @@ if (
     $actionMenuDisplayHeight = [int]$activeManifestData.recommended_display_height
 }
 $actionMenuSmokeRoot = Join-Path $projectRoot ".test-sandbox\release-smoke\$runId\interaction-menu"
+$actionMenuSmokeReport = Join-Path $actionMenuSmokeRoot "report.json"
 & $python ".\tools\smoke_interaction_menu.py" `
     --manifest $activeManifest `
-    --output (Join-Path $actionMenuSmokeRoot "report.json") `
+    --output $actionMenuSmokeReport `
     --capture (Join-Path $actionMenuSmokeRoot "interaction-menu.png") `
     --display-height $actionMenuDisplayHeight
 if ($LASTEXITCODE -ne 0) {
@@ -79,9 +104,10 @@ if (
         $hybridDisplayHeight = [int]$activeManifestData.recommended_display_height
     }
     $hybridSmokeRoot = Join-Path $projectRoot ".test-sandbox\release-smoke\$runId\hybrid-window"
+    $hybridPetWindowSmokeReport = Join-Path $hybridSmokeRoot "report.json"
     & $python ".\tools\smoke_hybrid_pet_window.py" `
         --manifest $activeManifest `
-        --output (Join-Path $hybridSmokeRoot "report.json") `
+        --output $hybridPetWindowSmokeReport `
         --capture-dir (Join-Path $hybridSmokeRoot "captures") `
         --display-height $hybridDisplayHeight
     if ($LASTEXITCODE -ne 0) {
@@ -188,18 +214,29 @@ if (
             throw "Live2D 六连表情自动轮动烟测失败。"
         }
     }
-    & $python ".\tools\smoke_double_click_chat.py" `
-        --manifest $activeManifest `
-        --output (Join-Path $hybridSmokeRoot "double-click-chat-report.json") `
-        --capture (Join-Path $hybridSmokeRoot "compact-chat.png") `
-        --display-height $hybridDisplayHeight
-    if ($LASTEXITCODE -ne 0) {
-        throw "Live2D 窗口双击快捷聊天烟测失败。"
-    }
     $hybridPetWindowSmokePassed = $true
 }
 
-& $python ".\main.py" --smoke-test-ms 1800
+$companionSmokeRoot = Join-Path `
+    $projectRoot `
+    ".test-sandbox\release-smoke\$runId\double-click-chat"
+$sourceDoubleClickSmokeReport = Join-Path $companionSmokeRoot "report.json"
+& $python ".\tools\smoke_double_click_chat.py" `
+    --manifest $activeManifest `
+    --output $sourceDoubleClickSmokeReport `
+    --capture (Join-Path $companionSmokeRoot "compact-chat.png") `
+    --display-height $actionMenuDisplayHeight
+if ($LASTEXITCODE -ne 0) {
+    throw "窗口双击快捷聊天与零联网烟测失败。"
+}
+
+$sourceSmokeReport = Join-Path `
+    $projectRoot `
+    ".test-sandbox\release-smoke\$runId\source-startup\report.json"
+& $python ".\main.py" `
+    --smoke-test-ms 1800 `
+    --smoke-report $sourceSmokeReport `
+    --smoke-expected-pet-id $PetId
 if ($LASTEXITCODE -ne 0) { throw "源码烟测失败。" }
 
 $packageStage = Join-Path $projectRoot ".release-staging\$PetId-$runId"
@@ -218,8 +255,29 @@ $packagedSettings = Join-Path $projectRoot ".test-sandbox\release-smoke\$runId\p
 $packagedCompanionData = Join-Path $projectRoot ".test-sandbox\release-smoke\$runId\packaged-companion"
 $env:ONEPIC_SETTINGS_DIR = $packagedSettings
 $env:ONEPIC_COMPANION_DATA_DIR = $packagedCompanionData
-& ".\dist\OnePicDesktopPet\OnePicDesktopPet.exe" --smoke-test-ms 2200
+$packagedSmokeReport = Join-Path `
+    $projectRoot `
+    ".test-sandbox\release-smoke\$runId\packaged-startup\report.json"
+& ".\dist\OnePicDesktopPet\OnePicDesktopPet.exe" `
+    --smoke-test-ms 2200 `
+    --smoke-report $packagedSmokeReport `
+    --smoke-expected-pet-id $PetId
 if ($LASTEXITCODE -ne 0) { throw "打包后 EXE 烟测失败。" }
+$packagedCompanionSmokeRoot = Join-Path `
+    $projectRoot `
+    ".test-sandbox\release-smoke\$runId\packaged-double-click-chat"
+$packagedDoubleClickSmokeReport = Join-Path `
+    $packagedCompanionSmokeRoot `
+    "report.json"
+& ".\dist\OnePicDesktopPet\OnePicDesktopPet.exe" `
+    --smoke-double-click-chat-output `
+    $packagedDoubleClickSmokeReport `
+    --smoke-double-click-chat-capture `
+    (Join-Path $packagedCompanionSmokeRoot "compact-chat.png") `
+    --smoke-expected-pet-id $PetId
+if ($LASTEXITCODE -ne 0) {
+    throw "打包后 EXE 双击快捷聊天与零自动请求烟测失败。"
+}
 
 $releaseRoot = Join-Path $projectRoot "dist\releases\$PetId-$runId"
 $finalizeArguments = @(
@@ -230,12 +288,24 @@ $finalizeArguments = @(
     "--distribution", ".\dist\OnePicDesktopPet",
     "--output-directory", $releaseRoot,
     "--preparation-report", (Join-Path $packageStage "package-preparation.json"),
+    "--tests-report", $testReport,
+    "--source-smoke-report", $sourceSmokeReport,
+    "--packaged-smoke-report", $packagedSmokeReport,
+    "--interaction-menu-smoke-report", $actionMenuSmokeReport,
+    "--double-click-chat-smoke-report", $sourceDoubleClickSmokeReport,
+    "--packaged-double-click-chat-smoke-report", $packagedDoubleClickSmokeReport,
     "--tests-passed",
     "--source-smoke-passed",
-    "--packaged-smoke-passed"
+    "--packaged-smoke-passed",
+    "--double-click-chat-smoke-passed",
+    "--packaged-double-click-chat-smoke-passed"
 )
 if ($hybridPetWindowSmokePassed) {
     $finalizeArguments += "--hybrid-pet-window-smoke-passed"
+    $finalizeArguments += @(
+        "--hybrid-pet-window-smoke-report",
+        $hybridPetWindowSmokeReport
+    )
 }
 & $python @finalizeArguments
 $releaseExitCode = $LASTEXITCODE
@@ -264,6 +334,54 @@ finally {
     }
     else {
         $env:QT_QPA_PLATFORM = $savedQtPlatform
+    }
+    if ($null -eq $savedUserRoot) {
+        Remove-Item Env:ONEPIC_USER_ROOT -ErrorAction SilentlyContinue
+    }
+    else {
+        $env:ONEPIC_USER_ROOT = $savedUserRoot
+    }
+    if ($null -eq $savedPetManifest) {
+        Remove-Item Env:ONEPIC_PET_MANIFEST -ErrorAction SilentlyContinue
+    }
+    else {
+        $env:ONEPIC_PET_MANIFEST = $savedPetManifest
+    }
+    if ($null -eq $savedPetCatalog) {
+        Remove-Item Env:ONEPIC_PET_CATALOG -ErrorAction SilentlyContinue
+    }
+    else {
+        $env:ONEPIC_PET_CATALOG = $savedPetCatalog
+    }
+    if ($null -eq $savedBreakTestMode) {
+        Remove-Item Env:ONEPIC_BREAK_TEST_MODE -ErrorAction SilentlyContinue
+    }
+    else {
+        $env:ONEPIC_BREAK_TEST_MODE = $savedBreakTestMode
+    }
+    if ($null -eq $savedTestsPassed) {
+        Remove-Item Env:ONEPIC_TESTS_PASSED -ErrorAction SilentlyContinue
+    }
+    else {
+        $env:ONEPIC_TESTS_PASSED = $savedTestsPassed
+    }
+    if ($null -eq $savedIncludeUserAssets) {
+        Remove-Item Env:ONEPIC_INCLUDE_USER_ASSETS -ErrorAction SilentlyContinue
+    }
+    else {
+        $env:ONEPIC_INCLUDE_USER_ASSETS = $savedIncludeUserAssets
+    }
+    if ($null -eq $savedPackageUserRoot) {
+        Remove-Item Env:ONEPIC_PACKAGE_USER_ROOT -ErrorAction SilentlyContinue
+    }
+    else {
+        $env:ONEPIC_PACKAGE_USER_ROOT = $savedPackageUserRoot
+    }
+    if ($null -eq $savedIncludeSelfieAsset) {
+        Remove-Item Env:ONEPIC_INCLUDE_SELFIE_ASSET -ErrorAction SilentlyContinue
+    }
+    else {
+        $env:ONEPIC_INCLUDE_SELFIE_ASSET = $savedIncludeSelfieAsset
     }
 }
 exit $releaseExitCode

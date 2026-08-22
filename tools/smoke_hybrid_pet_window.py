@@ -2,12 +2,14 @@
 
 同时支持真实 Cubism 参数渲染和分层 WebGL 安全后端，避免把后端字段差异
 误判成透明帧、眨眼或自主运动失败；Cubism 后端还会在 4.8 秒窗口内采样
-视线与头部目标，阻止只有配置开关而没有真实运行变化的交付包发布。
+视线与头部目标，阻止只有配置开关而没有真实运行变化的交付包发布。报告带稳定
+schema 版本，供最终发布取证读取。
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -22,6 +24,12 @@ from PySide6.QtWidgets import QApplication
 from onepic_desktop_pet.behavior import PetState
 from onepic_desktop_pet.config import PetSettings
 from onepic_desktop_pet.window import PetWindow
+
+
+def _file_sha256(path: Path) -> str:
+    """计算被测 runtime manifest 的 SHA-256。"""
+
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 MINIMUM_GAZE_MOVE_COUNT = 2
@@ -517,6 +525,7 @@ def main() -> int:
         head_motion_enabled=head_motion_enabled,
     )
     report = {
+        "schema_version": 1,
         "status": (
             "passed"
             if state.get("success")
@@ -531,6 +540,9 @@ def main() -> int:
             and lively_motion_summary["passed"]
             else "failed"
         ),
+        "pet_id": manifest.get("pet_id"),
+        "build_id": manifest.get("build_id"),
+        "runtime_manifest_sha256": _file_sha256(manifest_path),
         "manifest": str(manifest_path),
         "blink_expected": blink_enabled,
         "idle_capture_mode": (
