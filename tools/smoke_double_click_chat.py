@@ -1,12 +1,13 @@
 """在真实 PetWindow 上双击并验证紧凑聊天窗端到端打开且不联网。
 
 精灵路线在窗口显示后即可测试；只有混合 Live2D 路线需要等待 WebGL 就绪，
-避免把纯精灵宠物误判为加载超时。
+避免把纯精灵宠物误判为加载超时。JSON 报告记录实际 pet-id，供发布终审绑定。
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -21,6 +22,12 @@ from onepic_desktop_pet.companion.storage import CompanionStorage
 from onepic_desktop_pet.companion.ui import CompanionController
 from onepic_desktop_pet.config import PetSettings
 from onepic_desktop_pet.window import PetWindow
+
+
+def _file_sha256(path: Path) -> str:
+    """计算被测 runtime manifest 的 SHA-256。"""
+
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def rendering_is_ready(manifest: dict[str, object], live2d_ready: bool) -> bool:
@@ -137,7 +144,11 @@ def main() -> int:
         and result.get("capture_saved")
     )
     report = {
+        "schema_version": 1,
         "status": "passed" if passed else "failed",
+        "pet_id": manifest.get("pet_id"),
+        "build_id": manifest.get("build_id"),
+        "runtime_manifest_sha256": _file_sha256(manifest_path),
         "manifest": str(manifest_path),
         "display_height": args.display_height,
         "capture": str(args.capture.resolve()),

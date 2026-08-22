@@ -4,8 +4,9 @@
 休息、互动和自拍的桌面宠物。仓库另含一个原生 Android 悬浮桌宠端，用于复用已经
 审批的精灵运行包。
 
-当前 `v0.20.1` 是面向持续生产的 OnePic 桌宠框架版本，包含升级基础款、进阶动作、
-可选混合 Live2D、Windows/Android 运行端、活动区域控制、发布审计与配套制作 skill。
+当前 `v0.21.0` 是面向持续生产的 OnePic 桌宠框架版本，包含升级基础款、进阶动作、
+可选混合 Live2D、Windows/Android 运行端、只读 Agent 制作控制面、活动区域控制、
+发布审计与配套制作 skill。
 仓库保留一套公开演示角色动作，私有客户素材继续隔离在 `user_assets/`。
 
 ## 当前功能
@@ -15,6 +16,8 @@
 - 自适应头部摸头反馈：短促惊讶 → 害羞/开心 → 平滑待机，带节流和无重复分支；
 - 默认制作升级基础款：38 帧基础配方 + 新宠物默认 2 张摸头过渡帧；只有用户
   明确提出 Live2D、Cubism 或混合版时才启用下述可选路线；
+- `pet_workspace.py agent-status` 从当前文件、审批与 QA 证据派生阶段、阻塞和唯一
+  安全下一步；每次行动后重新观察，用户视觉门禁仍不可自动越过；
 - 可选混合 Live2D 待机：先探测 Cubism 参数是否真的绑定；可用参数或已授权
   分层 WebGL 驱动眨眼、头身呼吸和手臂轻摆，其余动作继续使用 38 帧基础 +
   0–2 摸头过渡帧，并在失败时自动回退精灵；
@@ -133,14 +136,24 @@ powershell -ExecutionPolicy Bypass -File .\scripts\new_pet.ps1 `
 .\.venv\Scripts\python.exe .\tools\onepic_workflow.py approve-character
 ```
 
-生成动作后还必须生成并查看走路 GIF：
+生成动作后先重新观察；按 `decision.command` 生成走路 GIF，再把报告引用的当前
+GIF 与八帧证据交给用户查看：
 
 ```powershell
-.\.venv\Scripts\python.exe .\tools\onepic_workflow.py walk-review
-.\.venv\Scripts\python.exe .\tools\onepic_workflow.py approve-walk --yes
+.\.venv\Scripts\python.exe .\tools\pet_workspace.py agent-status new-pet
 ```
 
-没有完成两个确认，程序不会加载私有角色，个人版本打包也会被阻止。
+只有用户对这一次证据明确通过或否决后，才原样执行快照中的完整
+`decision.approval_command` / `rejection_command`，或用 `required_inputs` 安全渲染
+对应 `rejection_command_template`，随后再次运行 `agent-status`；不要直接执行模板
+或手写省略证据哈希的审批命令。`static` 与
+`vehicle-seated` 项目没有八相位走路时，状态机会先给出
+`interaction-review --mode ... --preview ...`，提交替代互动预览后采用相同的
+展示、批准/否决和重新观察闭环；对应 CAS 命令同时绑定预览哈希与 mode。
+`full-body`、`animal` 必须完成八相位走路，不能用互动替代；若走路与互动都已
+批准，验证与发布最小 workflow 以走路为准，互动只在允许模式且没有批准走路时
+后备。没有完成角色与走路/替代互动确认，程序不会加载私有角色，个人版本打包
+也会被阻止。
 
 更换角色后可以生成八种表情符号联系表进行视觉检查：
 
@@ -167,11 +180,44 @@ user_assets/selfie.jpeg
 .\scripts\build.ps1
 ```
 
-默认打包生成不含任何 `user_assets/` 的公开演示版本。只有角色和走路/替代互动均确认后，才能一键构建完整目录分享包：
+默认打包生成不含任何 `user_assets/` 的公开演示版本。只有角色和走路/替代互动均
+确认、runtime/QA/输入指纹一致，且用户查看当前 build 的 GIF、联系表、QA 与真实
+窗口后明确通过，才能原样执行 `agent-status` 返回的
+`decision.approval_command` 并进入 `ready_to_release`。否决通常返回带
+`{user_feedback}` 的 `decision.rejection_command_template`：只填
+`required_inputs` 指定的原始反馈并安全转义，不能把模板当命令直接执行。无占位符的
+`command` / `approval_command` / `rejection_command` / `recovery_command` 才能原样
+执行；所有动作后都再次观察。
+构建失败时先检查隔离的 `failed-builds/` 和报告；只有确认是可重试的瞬态失败后，
+才用 `required_inputs.diagnostic_reason` 渲染 `recovery_command_template`，不要盲目
+重试或回滚。
+
+仅修改 `pet-config.json` 的 `sharing` 授权不会废止已验收 runtime；应用源码、
+打包资源、配方、配置的运行字段或已批准素材变化会改变构建输入，必须重新构建和
+验收。状态进入 `ready_to_release` 后，才能一键构建完整目录分享包：
 
 ```powershell
 .\scripts\release_pet.ps1 -PetId new-pet -Mode share-no-selfie
 ```
+
+发布准备报告采用 schema v2：每次生成随机 `preparation_id` 和 `prepared_at`，并绑定
+QA、包内活动指针、最小 workflow 与可选自拍 SHA-256。finalize 会重新检查当前
+workflow、QA、runtime 验收和 `share-with-approved-selfie` 授权，再按哈希核对成品
+自拍与 package-preparation；任何变化都要求重新准备。
+
+finalize 还必须读取 schema v1、`status=passed` 的六份 JSON 证据：UnitOnly 测试、
+源码启动、成品启动、互动菜单、源码双击聊天、成品双击聊天。除测试外五份报告都
+必须匹配当前 `build_id` 与 `runtime_manifest_sha256`；Hybrid 报告也绑定当前
+pet/runtime。两份成品证据还必须绑定
+最终 `OnePicDesktopPet.exe` 的 SHA-256、完整 one-dir `distribution_sha256`、pet-id
+和本次 `preparation_id`；烟测后替换 `_internal` 任一文件都会失败，退出码或
+passed 开关不能代替证据文件。隐私扫描只对 `_internal/PySide6` 的随附 vendor 源
+目录名作窄豁免，`_internal/user_assets` 中的 source/candidate/drafts/backups/
+failed-builds/staging 一律拒绝。
+
+烟测隔离并在结束后恢复设置、用户目录、宠物定位、陪伴、演示与测试环境变量；此外
+明确恢复 `ONEPIC_TESTS_PASSED`、`ONEPIC_INCLUDE_USER_ASSETS`、
+`ONEPIC_PACKAGE_USER_ROOT` 和 `ONEPIC_INCLUDE_SELFIE_ASSET`。
 
 打包结果位于：
 

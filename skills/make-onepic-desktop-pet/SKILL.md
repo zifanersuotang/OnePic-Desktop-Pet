@@ -1,6 +1,6 @@
 ---
 name: make-onepic-desktop-pet
-description: Create, revise, migrate, validate, and release a Windows desktop pet with the existing Taylor154/OnePic-Desktop-Pet framework. Use for a new image/video pet, character or walk approval, 40-frame upgraded-base assembly, runtime movement-region control, advanced multi-frame and micro-expression customization, optional side-walk variants and local dialogue, opt-in directional gaze, hybrid Live2D idle rendering, QA repair, legacy migration, or a privacy-safe complete-directory Windows ZIP.
+description: Create, revise, migrate, validate, and release a Windows desktop pet with the existing Taylor154/OnePic-Desktop-Pet framework. Use for a new image/video pet, character or walk approval, 40-frame upgraded-base assembly, runtime movement-region control, default double-click compact chat UI, advanced multi-frame and micro-expression customization, optional side-walk variants and local dialogue, opt-in directional gaze, hybrid Live2D idle rendering, QA repair, legacy migration, or a privacy-safe complete-directory Windows ZIP.
 ---
 
 # Make OnePic Desktop Pet
@@ -39,6 +39,13 @@ only to autonomous walking and cursor chase. Manual dragging ignores that custom
 rectangle while retaining the visible-screen safety boundary. This is a zero-frame
 runtime preference and requires no character, walk, or extension approval.
 
+Every Windows pet inherits `companion_ui.double_click_chat: true`: double-click
+opens the compact chat page and replies use the crystal text bubble. This UI
+entry is independent of the optional offline dialogue pack and does not enable
+networking; opening it must make no request, and cloud chat remains off until
+the user configures it and clicks Send. Disable the entry only when the user
+explicitly asks.
+
 ## Start
 
 1. Read project `AGENTS.md`, `文件夹说明.md`, and `agent-guide/AGENT_GUIDE.md`.
@@ -49,6 +56,26 @@ runtime preference and requires no character, walk, or extension approval.
 4. Create a unique workspace with `scripts/new_pet.ps1`; select one of
    `full-body`, `half-body`, `animal`, `vehicle-seated`, or `static`.
 5. Keep all private inputs under `user_assets/pets/<pet-id>/`.
+
+For an existing workspace, and again after every mutation, approval, failure,
+or resumed turn, run:
+
+```powershell
+.\.venv\Scripts\python.exe .\tools\pet_workspace.py agent-status <pet-id>
+```
+
+Treat its `decision` as the single allowed next production action, then observe
+again. If `must_pause` is true, stop for the named user input or approval. The
+snapshot is read-only and cannot replace full-resolution visual review. Read
+[references/agent-loop.md](references/agent-loop.md) for the control contract,
+stable blocker categories, and recovery rules. After presenting current
+evidence, use the matching `decision` field only when the user explicitly makes
+that decision. A non-null `command`, `approval_command`, `rejection_command`, or
+`recovery_command` without placeholders is executable exactly as emitted.
+Never execute `command_template`, `rejection_command_template`, or
+`recovery_command_template` literally: collect only the values named by
+`required_inputs`, safely escape each as one argument, render the template, and
+do not invent extra inputs. Reobserve immediately afterward.
 
 For video, use a frame extracted from the original video as `source/selfie.png`.
 For fictional or legacy generated characters with no original photo, set
@@ -76,7 +103,21 @@ After all eight action-source gates pass, create the eight physical walk
 phases. For every newly initialized pet, also create `touch_soften.png` and
 `touch_return.png`; migrated pets may omit them and use the runtime blend
 fallback. Generate and show the walk GIF, then pause again. Static or vehicle
-projects may use a confirmed alternative-interaction preview.
+projects without an eight-phase walk must submit an alternative preview with
+the rendered `command_template` after supplying its declared `preview_path`.
+Reobserve, present that preview, then use only the exact approval command or
+the rejection template rendered with the declared user feedback; its CAS binds both
+the preview hash and interaction mode. A rejection records the user's feedback;
+revise from the approved character and submit a new preview instead of changing
+status directly. `full-body` and `animal` are walk-only. If both walk and
+interaction are approved, validation and the minimal release workflow are
+walk-first; interaction is only a no-walk fallback for an allowed pet mode.
+
+A migrated pet that declares dedicated touch transitions but lacks current
+provenance is different from a true zero-transition fallback. Run the reported
+`touch-transitions` action: it deterministically rebuilds from approved
+sources, backs up existing transition files, and requires visual review of the
+new runtime. Never silently adopt the unprovenanced files.
 
 Approvals live only in `user_assets/pets/<pet-id>/workflow.json` and must remain
 bound to the current material hashes.
@@ -113,8 +154,30 @@ After both gates:
 
 Inspect all artifacts listed in
 [references/qa-checklist.md](references/qa-checklist.md). Build failures must
-leave the last runtime active and quarantine staging; use
-`scripts/rollback_pet.ps1` to restore the recorded previous version.
+leave the last runtime active and quarantine staging; inspect `failed-builds/`
+and do not rerun the same build blindly. Only after diagnosing a transient
+failure, execute an exact `decision.recovery_command`, or safely render
+`recovery_command_template` with its declared `diagnostic_reason`, to archive
+the diagnosis and permit one retry. Do not roll back an unchanged active runtime.
+Use `scripts/rollback_pet.ps1`
+only after a successful activation is later rejected, and first verify that
+`user_assets/active-pet.json` names the intended pet.
+
+After presenting the current build's GIFs, contact sheet, QA, and real window,
+run `agent-status`. Only when the user explicitly accepts or rejects that exact
+evidence, execute the returned `decision.approval_command` or
+an exact `decision.rejection_command`; when rejection is a template, render it
+only with `required_inputs.user_feedback`. Then reobserve:
+
+```powershell
+.\.venv\Scripts\python.exe .\tools\pet_workspace.py agent-status <pet-id>
+```
+
+An accepted build must report `ready_to_release`. Changing only the `sharing`
+section does not invalidate runtime review. A changed application source,
+packaging resource, runtime config field, recipe, approved source frame, touch
+provenance, manifest, or QA does invalidate it and requires a new build and
+review.
 
 Release only with:
 
@@ -123,7 +186,28 @@ Release only with:
 ```
 
 Choose `private-local`, `share-with-approved-selfie`, or `share-no-selfie`.
-Deliver the complete-directory ZIP and release report, never an EXE alone.
+The release reuses the reviewed runtime, then runs both source and packaged-EXE
+double-click chat smoke tests. Deliver the complete-directory ZIP and release
+report, never an EXE alone. `package-preparation.json` is schema v2 with a fresh
+random `preparation_id`, `prepared_at`, and hashes for QA, the packaged active
+pointer, minimal workflow, and optional selfie. Finalize rechecks the current
+workflow, QA, reviewed runtime, and share-with selfie authorization; the
+packaged selfie must match its recorded hash.
+
+Finalize also requires six schema-v1 passed JSON reports: UnitOnly tests, source
+startup, packaged startup, interaction menu, source double-click chat, and
+packaged double-click chat. Every non-test report must match the current
+`build_id` and `runtime_manifest_sha256`; a hybrid report must also bind the
+current pet/runtime. Both packaged reports must bind the final EXE
+SHA-256, the entire one-dir `distribution_sha256`, pet ID, and preparation ID;
+changing any `_internal` file after those smokes fails finalization. Boolean
+flags and exit codes alone are not evidence.
+
+Privacy scanning exempts a `source` directory name only inside bundled
+`_internal/PySide6` vendor content. It must still reject private directory names
+under `_internal/user_assets`. Smoke tests isolate and restore all overrides,
+including `ONEPIC_TESTS_PASSED`, `ONEPIC_INCLUDE_USER_ASSETS`,
+`ONEPIC_PACKAGE_USER_ROOT`, and `ONEPIC_INCLUDE_SELFIE_ASSET`.
 
 ## Privacy
 

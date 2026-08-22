@@ -1,5 +1,6 @@
 """
-本模块测试一图桌宠的原图登记、标准角色确认和走路确认门禁。
+本模块测试一图桌宠的原图登记、标准角色、走路和替代互动确认门禁，并验证走路
+必须恰好八帧，所有正负反馈均以 CAS 绑定用户实际查看的动态证据。
 
 测试只在 pytest 临时目录创建原图、候选图、走路帧和 workflow JSON，
 不读取或覆盖真实 `user_assets/`，不启动 GUI，也不访问网络。
@@ -8,6 +9,7 @@
 from pathlib import Path
 
 from PIL import Image
+import pytest
 
 from onepic_desktop_pet.workflow import (
     WorkflowError,
@@ -105,8 +107,126 @@ def test_character_and_walk_require_explicit_user_approval(
     assert (user_root / "review" / "walk-preview.gif").is_file()
     assert not custom_pet_is_approved(user_root / "workflow.json")
 
-    onepic_workflow.approve_walk(True)
+    onepic_workflow.approve_walk(
+        True,
+        expected_preview_sha256=state["walk"]["preview_sha256"],
+        expected_asset_sha256=state["walk"]["asset_sha256"],
+    )
     assert custom_pet_is_approved(user_root / "workflow.json")
+
+
+def test_walk_review_rejects_more_than_eight_frames(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    """多余帧不能偷偷进入基础八相位门禁。"""
+
+    user_root = _configure_private_root(monkeypatch, tmp_path)
+    source = tmp_path / "source.png"
+    candidate = tmp_path / "candidate.png"
+    _save_image(source, (240, 220, 210, 255))
+    _save_image(candidate, (120, 80, 60, 255))
+    onepic_workflow.register_source(source)
+    onepic_workflow.register_character_candidate(candidate, ["八帧角色"])
+    onepic_workflow.approve_character(True)
+
+    pet_root = user_root / "pet"
+    walk_paths = []
+    for index in range(9):
+        relative = f"walk/walk_{index + 1:02d}.png"
+        _save_image(pet_root / relative, (40 + index * 10, 80, 120, 255))
+        walk_paths.append(relative)
+    manifest = pet_root / "manifest.json"
+    manifest.write_text(
+        '{"animations": {"walk": '
+        + str(walk_paths).replace("'", '"')
+        + "}}",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(WorkflowError, match="必须恰好 8 帧"):
+        onepic_workflow.create_walk_review(manifest)
+
+
+def test_walk_rejection_persists_feedback_for_replanning(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    """用户否决必须绑定当前 GIF/帧束，并保留可驱动修订的原始反馈。"""
+
+    user_root = _configure_private_root(monkeypatch, tmp_path)
+    source = tmp_path / "source.png"
+    candidate = tmp_path / "candidate.png"
+    _save_image(source, (240, 220, 210, 255))
+    _save_image(candidate, (120, 80, 60, 255))
+    onepic_workflow.register_source(source)
+    onepic_workflow.register_character_candidate(candidate, ["负反馈角色"])
+    onepic_workflow.approve_character(True)
+    pet_root = user_root / "pet"
+    walk_paths = []
+    for index in range(8):
+        relative = f"walk/walk_{index + 1:02d}.png"
+        _save_image(pet_root / relative, (40 + index * 10, 80, 120, 255))
+        walk_paths.append(relative)
+    manifest = pet_root / "manifest.json"
+    manifest.write_text(
+        '{"animations": {"walk": '
+        + str(walk_paths).replace("'", '"')
+        + "}}",
+        encoding="utf-8",
+    )
+    state = onepic_workflow.create_walk_review(manifest)
+
+    rejected = onepic_workflow.reject_walk(
+        True,
+        reason="右脚落地像滑步",
+        expected_preview_sha256=state["walk"]["preview_sha256"],
+        expected_asset_sha256=state["walk"]["asset_sha256"],
+    )
+
+    assert rejected["walk"]["status"] == "rejected"
+    assert rejected["walk"]["rejection_reason"] == "右脚落地像滑步"
+    assert custom_pet_is_approved(user_root / "workflow.json") is False
+
+
+def test_changed_walk_preview_cannot_be_approved(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    """用户查看后被替换的 GIF 必须重新生成，不能沿用旧确认。"""
+
+    user_root = _configure_private_root(monkeypatch, tmp_path)
+    source = tmp_path / "source.png"
+    candidate = tmp_path / "candidate.png"
+    _save_image(source, (240, 220, 210, 255))
+    _save_image(candidate, (120, 80, 60, 255))
+    onepic_workflow.register_source(source)
+    onepic_workflow.register_character_candidate(candidate, ["预览角色"])
+    onepic_workflow.approve_character(True)
+
+    pet_root = user_root / "pet"
+    walk_paths = []
+    for index in range(8):
+        relative = f"walk/walk_{index + 1:02d}.png"
+        _save_image(pet_root / relative, (40 + index * 10, 80, 120, 255))
+        walk_paths.append(relative)
+    manifest = pet_root / "manifest.json"
+    manifest.write_text(
+        '{"animations": {"walk": '
+        + str(walk_paths).replace("'", '"')
+        + "}}",
+        encoding="utf-8",
+    )
+    state = onepic_workflow.create_walk_review(manifest)
+    preview = tmp_path / state["walk"]["preview"]
+    Image.new("RGB", (24, 24), "red").save(preview, "GIF")
+
+    with pytest.raises(WorkflowError, match="提交后变化"):
+        onepic_workflow.approve_walk(
+            True,
+            expected_preview_sha256=state["walk"]["preview_sha256"],
+            expected_asset_sha256=state["walk"]["asset_sha256"],
+        )
 
 
 def test_changed_candidate_and_rejected_character_cannot_pass_gate(
@@ -160,16 +280,117 @@ def test_confirmed_directional_interaction_can_replace_walk_gate(
     onepic_workflow.approve_character(True)
     assert custom_pet_is_approved(user_root / "workflow.json") is False
 
-    state = onepic_workflow.approve_interaction(
-        True,
+    state = onepic_workflow.submit_interaction_preview(
         mode="directional_original_video_32",
         preview_path=preview,
+    )
+    expected_hash = state["interaction"]["preview_sha256"]
+    assert state["interaction"]["status"] == "awaiting_user_confirmation"
+    with pytest.raises(WorkflowError, match="模式已切换"):
+        onepic_workflow.approve_interaction(
+            True,
+            expected_preview_sha256=expected_hash,
+            expected_mode="stationary_vehicle",
+        )
+
+    state = onepic_workflow.approve_interaction(
+        True,
+        expected_preview_sha256=expected_hash,
+        expected_mode="directional_original_video_32",
     )
 
     assert state["interaction"]["status"] == "approved"
     assert state["interaction"]["user_confirmed"] is True
+    assert state["interaction"]["approved_character_sha256"] == (
+        state["character"]["candidate_sha256"]
+    )
     assert state["walk"]["status"] == "not_generated"
     assert custom_pet_is_approved(user_root / "workflow.json") is True
+
+
+def test_interaction_rejection_is_cas_bound_and_requires_new_submission(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    """互动否决保存原始反馈；旧哈希不能批准，新提交才重新开放确认。"""
+
+    _configure_private_root(monkeypatch, tmp_path)
+    source = tmp_path / "source.png"
+    candidate = tmp_path / "candidate.png"
+    preview = tmp_path / "interaction.gif"
+    _save_image(source, (230, 220, 210, 255))
+    _save_image(candidate, (100, 90, 80, 255))
+    Image.new("RGB", (48, 64), (30, 40, 50)).save(preview, "GIF")
+    onepic_workflow.register_source(source)
+    onepic_workflow.register_character_candidate(candidate, ["原视频人物"])
+    onepic_workflow.approve_character(True)
+
+    pending = onepic_workflow.submit_interaction_preview(
+        mode="stationary_character",
+        preview_path=preview,
+    )
+    old_hash = pending["interaction"]["preview_sha256"]
+    rejected = onepic_workflow.reject_interaction(
+        True,
+        reason="循环末尾有跳帧",
+        expected_preview_sha256=old_hash,
+        expected_mode="stationary_character",
+    )
+    assert rejected["interaction"]["status"] == "rejected"
+    assert rejected["interaction"]["rejection_reason"] == "循环末尾有跳帧"
+
+    with pytest.raises(WorkflowError, match="没有等待反馈"):
+        onepic_workflow.approve_interaction(
+            True,
+            expected_preview_sha256=old_hash,
+            expected_mode="stationary_character",
+        )
+    with pytest.raises(WorkflowError, match="没有变化"):
+        onepic_workflow.submit_interaction_preview(
+            mode="stationary_character",
+            preview_path=preview,
+        )
+
+    Image.new("RGB", (48, 64), (90, 40, 50)).save(preview, "GIF")
+    revised = onepic_workflow.submit_interaction_preview(
+        mode="stationary_character",
+        preview_path=preview,
+    )
+    assert revised["interaction"]["status"] == "awaiting_user_confirmation"
+    assert revised["interaction"]["preview_sha256"] != old_hash
+
+
+def test_new_character_candidate_invalidates_old_interaction(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    """重新登记标准角色时必须清空旧互动，不能把旧预览批准沿用到新角色。"""
+
+    user_root = _configure_private_root(monkeypatch, tmp_path)
+    source = tmp_path / "source.png"
+    candidate = tmp_path / "candidate.png"
+    preview = tmp_path / "interaction.gif"
+    _save_image(source, (230, 220, 210, 255))
+    _save_image(candidate, (100, 90, 80, 255))
+    Image.new("RGB", (48, 64), (30, 40, 50)).save(preview, "GIF")
+    onepic_workflow.register_source(source)
+    onepic_workflow.register_character_candidate(candidate, ["第一版"])
+    onepic_workflow.approve_character(True)
+    pending = onepic_workflow.submit_interaction_preview(
+        mode="stationary_character",
+        preview_path=preview,
+    )
+    onepic_workflow.approve_interaction(
+        True,
+        expected_preview_sha256=pending["interaction"]["preview_sha256"],
+        expected_mode="stationary_character",
+    )
+    assert custom_pet_is_approved(user_root / "workflow.json") is True
+
+    _save_image(candidate, (120, 70, 60, 255))
+    state = onepic_workflow.register_character_candidate(candidate, ["第二版"])
+    assert state["interaction"]["status"] == "not_generated"
+    assert custom_pet_is_approved(user_root / "workflow.json") is False
 
 
 def test_legacy_workflow_migrates_per_pet_and_binds_preview_hash(

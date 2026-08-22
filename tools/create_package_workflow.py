@@ -1,8 +1,7 @@
-"""Create the minimal approval state needed by a packaged desktop pet.
+"""为分享版桌宠生成运行门禁所需的最小审批状态。
 
-The shareable build does not need source paths, source hashes, review files, or
-customer originals.  This tool preserves only the approval fields consumed by
-the runtime gate.
+分享包不需要来源路径、来源哈希、评审文件或客户原图。本工具只保留运行门禁读取的
+审批字段；替代互动同时保留预览和标准角色哈希，确保包内互动仍绑定获批角色。
 """
 
 from __future__ import annotations
@@ -44,16 +43,7 @@ def main() -> int:
             ],
         },
     }
-    if interaction_is_approved(state):
-        interaction = state["interaction"]
-        packaged["interaction"] = {
-            "status": "approved",
-            "user_confirmed": True,
-            "mode": interaction["mode"],
-            "preview_sha256": interaction["preview_sha256"],
-            "approved_asset_sha256": interaction["approved_asset_sha256"],
-        }
-    elif walk_is_approved(state):
+    if walk_is_approved(state):
         walk = state["walk"]
         asset_hash = walk.get("asset_sha256") or walk["preview_sha256"]
         packaged["walk"] = {
@@ -61,6 +51,20 @@ def main() -> int:
             "user_confirmed": True,
             "asset_sha256": asset_hash,
             "approved_asset_sha256": asset_hash,
+        }
+    elif interaction_is_approved(state):
+        interaction = state["interaction"]
+        packaged["interaction"] = {
+            "status": "approved",
+            "user_confirmed": True,
+            "mode": interaction["mode"],
+            "approved_mode": interaction["approved_mode"],
+            "preview_sha256": interaction["preview_sha256"],
+            "approved_asset_sha256": interaction["approved_asset_sha256"],
+            "character_sha256": interaction["character_sha256"],
+            "approved_character_sha256": interaction[
+                "approved_character_sha256"
+            ],
         }
 
     output = args.output.resolve()

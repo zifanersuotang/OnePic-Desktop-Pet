@@ -112,6 +112,25 @@ Live2D 自动切换路线。
 展示真实气泡预览，使用规范化配置计算语义 SHA-256，并把用户确认绑定到该哈希；
 台词、概率、冷却或动作映射变化后旧确认自动失效。
 
+## 双击快捷聊天 UI
+
+Windows 新工作区默认保留：
+
+```json
+{
+  "companion_ui": {
+    "double_click_chat": true,
+    "compact_chat": true,
+    "reply_bubble_style": "crystal"
+  }
+}
+```
+
+这是框架默认 UI，不是 `dialogue_system` 台词包，也不会自动启用云聊。
+构建器写入 `network_on_open: false`；双击只打开聊天页，右键菜单仍打开
+完整陪伴中心。只有用户明确要求禁用时才将 `double_click_chat` 设为
+`false`；陪伴存储不可用时必须回退到本地表情反馈，不阻断基础桌宠。
+
 ## 混合 Live2D
 
 显式选择 `hybrid-live2d` 后，`pet-config.json` 可增加 `hybrid_runtime`：

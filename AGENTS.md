@@ -31,3 +31,45 @@
     不增加帧数或审批门禁。分享包默认 `movement_region_enabled=false`，不得把
     制作者机器坐标写入宠物 manifest；用户开启后只约束自主走动与追鼠标，
     手动拖动忽略自定义矩形并继续保留屏幕防丢失边界。
+21. 接手已有宠物、恢复中断任务，以及每次文件变更、审批、失败或构建之后，必须运行
+    `tools/pet_workspace.py agent-status <pet-id>` 重新观察。每轮只执行报告中的一个
+    `allowed_next_actions`；`must_pause=true` 时停止等待对应用户输入或视觉确认，
+    不得把自动检查当成人工批准。`decision.command`、`approval_command`、
+    `rejection_command`、`recovery_command` 只有在非空且不含占位符时才可原样执行；
+    `command_template`、`rejection_command_template`、`recovery_command_template`
+    不可直接执行，只能收集 `required_inputs` 声明的值、安全转义为单个参数后渲染，
+    不得新增或猜测其他参数。每次执行后立即重新观察。
+22. 构建失败会隔离 staging 并保留当前活动版本，此时只检查 `failed-builds/`，不得
+    盲目重试或运行全局回滚。只有诊断为可重试的瞬态失败时，才按当前报告的
+    `decision.recovery_command`，或用 `required_inputs.diagnostic_reason` 安全渲染
+    `recovery_command_template`；只有某版本成功激活后又被用户否决时，先核对
+    `user_assets/active-pet.json` 的宠物 ID，再使用 `scripts/rollback_pet.ps1`。
+23. runtime、`assets-qa.json` 与 `latest-build.json` 必须绑定同一 build ID 和当前
+    构建输入指纹。用户查看该 build 的 GIF、联系表、QA 与真实窗口并明确验收后，
+    才能原样执行 `agent-status` 返回的 `decision.approval_command`；否决则执行完整
+    `rejection_command`，或用 `required_inputs.user_feedback` 安全渲染
+    `rejection_command_template` 并保留反馈。仅修改 `sharing` 不废止 runtime 验收，
+    但应用源码、打包资源或其他构建输入变化必须重新构建与验收。发布必须复用该已
+    验收 runtime，并以 fail-closed 方式核对包内固定清单路径、宠物身份、发布模式、
+    runtime/应用指纹和自拍包含状态；源码与包内 EXE 的真实双击聊天烟测必须在隔离并
+    可恢复的环境变量下全部通过。
+24. `full-body` 与 `animal` 只允许八相位走路门禁；`static` 与
+    `vehicle-seated` 路线没有八相位走路时，必须先用
+    `interaction-review` 提交替代互动预览，再由 `agent-status` 进入等待审批；通过或
+    否决都只能执行报告中同时绑定当前预览哈希与 mode 的对应命令，否决后从已批准
+    标准角色修订并重新提交，不得直接写入批准状态。若走路与互动都已批准，验证与
+    发布最小 workflow 始终以走路为准；互动只在没有已批准走路时作为允许模式的后备。
+25. `package-preparation.json` 必须为 schema v2，含随机 `preparation_id`、
+    `prepared_at`、QA、活动指针、最小 workflow 与可选自拍哈希。finalize 必须重查当前
+    workflow、QA、runtime 验收和 `share-with-approved-selfie` 授权，并按哈希核对包内
+    自拍；还必须读取 schema v1 且 passed 的测试、源码/成品启动、互动菜单、源码/成品
+    双击聊天六份 JSON 证据。除测试外五份报告都必须匹配当前 `build_id` 与
+    `runtime_manifest_sha256`，Hybrid 报告也必须绑定当前 pet/runtime。两份成品证据
+    还必须同时绑定最终 EXE SHA-256、完整
+    one-dir `distribution_sha256`、pet-id 与本次 `preparation_id`；烟测后替换
+    `_internal` 任一文件都必须失败，不能只依赖命令退出码或 passed 布尔值。
+26. 隐私扫描只允许 `_internal/PySide6` 随附 vendor 源中的 `source` 目录名例外；
+    `_internal/user_assets` 下出现 source、candidate、drafts、backups、failed-builds 或
+    staging 必须拒绝。发布脚本结束时还必须恢复 `ONEPIC_TESTS_PASSED`、
+    `ONEPIC_INCLUDE_USER_ASSETS`、`ONEPIC_PACKAGE_USER_ROOT`、
+    `ONEPIC_INCLUDE_SELFIE_ASSET` 及既有隔离环境变量。

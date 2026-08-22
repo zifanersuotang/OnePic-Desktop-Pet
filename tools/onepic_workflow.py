@@ -1,5 +1,5 @@
 """
-本模块提供“一图桌宠”原图登记和两个人工确认门禁的命令行工具。
+本模块提供“一图桌宠”原图登记和人工确认门禁的命令行工具。
 
 职责范围：
 - 登记用户最初上传的原图，保留私有原始副本，并生成全分辨率自拍 PNG；
@@ -7,6 +7,7 @@
 - 显式显示、置顶并激活人工确认窗口，避免确认进程在桌面后台无可见窗口；
 - 提供仅绑定本机回环地址的浏览器确认页，作为桌面隔离时的图形审批兜底；
 - 根据私有宠物清单生成走路 GIF 预览，等待用户确认动作自然度；
+- 为静态或载具路线提交替代互动预览，并以证据哈希执行确认或否决 CAS；
 - 迁移旧版审批时，同时绑定旧 GIF 证据和目标工作区的八帧素材束；
 - 查询当前流程状态，并为动作生成或打包执行门禁检查。
 
@@ -14,6 +15,8 @@ Agent 快速定位：
 - 原图登记位于 register_source()；
 - 标准角色候选和确认位于 register_character_candidate()、review_character_candidate()；
 - 走路预览和确认位于 create_walk_review()、approve_walk()；
+- 替代互动闭环位于 submit_interaction_preview()、approve_interaction() 和
+  reject_interaction()；
 - 命令行入口位于 main()。
 
 输入为用户本地图片和私有素材清单，输出只写入 Git 忽略的 `user_assets/`。
@@ -24,7 +27,7 @@ Agent 快速定位：
     py tools/onepic_workflow.py character-candidate --image candidate.png --feature 长辫子
     py tools/onepic_workflow.py approve-character
     py tools/onepic_workflow.py walk-review
-    py tools/onepic_workflow.py approve-walk --yes
+    py tools/pet_workspace.py agent-status <pet-id>
     py tools/onepic_workflow.py status
 """
 
@@ -35,6 +38,7 @@ import hashlib
 import html
 import json
 import os
+import re
 import secrets
 import shutil
 import threading
@@ -65,6 +69,7 @@ USER_ROOT = Path(
     os.environ.get("ONEPIC_USER_ROOT", PROJECT_ROOT / "user_assets")
 ).expanduser().resolve()
 STATE_PATH = USER_ROOT / "workflow.json"
+INTERACTION_MODE_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 
 def configure_pet(pet_id: str | None) -> Path:
@@ -188,6 +193,7 @@ def register_source(source_path: Path) -> dict[str, Any]:
             "identity_features": [],
         },
         "walk": {"status": "not_generated", "preview": None},
+        "interaction": {"status": "not_generated", "preview": None},
     }
     save_workflow(state, STATE_PATH)
     return state
@@ -218,6 +224,7 @@ def register_character_candidate(
         "submitted_at": now_utc(),
     }
     state["walk"] = {"status": "not_generated", "preview": None}
+    state["interaction"] = {"status": "not_generated", "preview": None}
     save_workflow(state, STATE_PATH)
     return state
 
@@ -278,6 +285,7 @@ def reject_character(reason: str = "用户要求重新生成") -> dict[str, Any]
     character.pop("approved_at", None)
     state["character"] = character
     state["walk"] = {"status": "not_generated", "preview": None}
+    state["interaction"] = {"status": "not_generated", "preview": None}
     save_workflow(state, STATE_PATH)
     return state
 
@@ -517,8 +525,8 @@ def create_walk_review(manifest_path: Path) -> dict[str, Any]:
         raise FileNotFoundError(f"找不到私有宠物清单：{manifest_file}")
     manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
     walk_paths = manifest.get("animations", {}).get("walk", [])
-    if len(walk_paths) < 8:
-        raise WorkflowError(f"走路预览至少需要 8 帧，当前只有 {len(walk_paths)} 帧。")
+    if len(walk_paths) != 8:
+        raise WorkflowError(f"走路预览必须恰好 8 帧，当前为 {len(walk_paths)} 帧。")
     frames: list[Image.Image] = []
     for relative in walk_paths:
         path = manifest_file.parent / relative
@@ -547,6 +555,10 @@ def create_walk_review(manifest_path: Path) -> dict[str, Any]:
         "preview_sha256": file_sha256(preview),
         "asset_sha256": asset_hash,
         "asset_binding_kind": "walk_frame_bundle",
+        "asset_paths": [
+            _relative((manifest_file.parent / relative).resolve())
+            for relative in walk_paths
+        ],
         "frame_count": len(frames),
         "submitted_at": now_utc(),
         "review_checks": [
@@ -560,7 +572,12 @@ def create_walk_review(manifest_path: Path) -> dict[str, Any]:
     return state
 
 
-def approve_walk(confirmed: bool) -> dict[str, Any]:
+def approve_walk(
+    confirmed: bool,
+    *,
+    expected_preview_sha256: str,
+    expected_asset_sha256: str,
+) -> dict[str, Any]:
     """在用户看过 GIF 后显式确认走路自然度。"""
 
     if not confirmed:
@@ -570,11 +587,30 @@ def approve_walk(confirmed: bool) -> dict[str, Any]:
     if walk.get("status") != "awaiting_user_confirmation":
         raise WorkflowError("当前没有等待确认的走路动态预览。")
     preview = walk.get("preview")
-    if not preview or not (PROJECT_ROOT / preview).is_file():
+    preview_path = PROJECT_ROOT / str(preview or "")
+    if not preview or not preview_path.is_file():
         raise WorkflowError("走路动态预览不存在，不能确认。")
+    expected_preview_hash = walk.get("preview_sha256")
+    if expected_preview_hash != expected_preview_sha256:
+        raise WorkflowError("等待确认的走路预览已切换，请重新展示最新 GIF。")
+    if (
+        not expected_preview_hash
+        or file_sha256(preview_path) != expected_preview_hash
+    ):
+        raise WorkflowError("走路动态预览已在提交后变化，请重新生成并查看。")
     asset_hash = walk.get("asset_sha256") or walk.get("preview_sha256")
     if not asset_hash:
         raise WorkflowError("走路预览缺少素材哈希，请重新生成预览。")
+    if asset_hash != expected_asset_sha256:
+        raise WorkflowError("等待确认的走路帧束已切换，请重新展示最新 GIF。")
+    asset_paths = walk.get("asset_paths")
+    if not isinstance(asset_paths, list) or len(asset_paths) != 8:
+        raise WorkflowError("走路预览缺少当前八帧路径绑定，请重新生成预览。")
+    current_paths = [PROJECT_ROOT / str(value) for value in asset_paths]
+    if not all(path.is_file() for path in current_paths):
+        raise WorkflowError("走路预览绑定的当前八帧不完整，请重新生成预览。")
+    if files_sha256(current_paths) != asset_hash:
+        raise WorkflowError("走路八帧已在展示后变化，请重新生成并查看 GIF。")
     walk.update(
         {
             "status": "approved",
@@ -588,32 +624,222 @@ def approve_walk(confirmed: bool) -> dict[str, Any]:
     return state
 
 
-def approve_interaction(
+def reject_walk(
     confirmed: bool,
+    *,
+    reason: str,
+    expected_preview_sha256: str,
+    expected_asset_sha256: str,
+) -> dict[str, Any]:
+    """以 CAS 记录用户对当前走路证据的否决和修改意见。"""
+
+    if not confirmed:
+        raise WorkflowError("拒绝走路预览必须传入 --yes 并记录用户原始反馈。")
+    state = require_character_approved(STATE_PATH)
+    walk = state.get("walk", {})
+    if not isinstance(walk, dict) or walk.get("status") != "awaiting_user_confirmation":
+        raise WorkflowError("当前没有等待反馈的走路动态预览。")
+    if (
+        walk.get("preview_sha256") != expected_preview_sha256
+        or walk.get("asset_sha256") != expected_asset_sha256
+    ):
+        raise WorkflowError("等待反馈的走路证据已切换，请重新展示最新 GIF。")
+    feedback = reason.strip()
+    if not feedback:
+        raise WorkflowError("拒绝走路预览时必须记录具体原因。")
+    walk.update(
+        {
+            "status": "rejected",
+            "user_confirmed": False,
+            "rejected_preview_sha256": expected_preview_sha256,
+            "rejected_asset_sha256": expected_asset_sha256,
+            "rejection_reason": feedback,
+            "rejected_at": now_utc(),
+        }
+    )
+    state["walk"] = walk
+    save_workflow(state, STATE_PATH)
+    return state
+
+
+def submit_interaction_preview(
     *,
     mode: str,
     preview_path: Path,
 ) -> dict[str, Any]:
-    """记录用户对静止、载具或鼠标跟随等替代互动的明确确认。"""
+    """把替代互动证据复制到当前工作区，并停在等待用户确认状态。"""
+
+    state = require_character_approved(STATE_PATH)
+    interaction_mode = mode.strip()
+    if INTERACTION_MODE_PATTERN.fullmatch(interaction_mode) is None:
+        raise WorkflowError("替代互动 mode 只能包含小写字母、数字、下划线或连字符。")
+    source = preview_path.resolve()
+    if not source.is_file():
+        raise WorkflowError(f"替代互动预览不存在：{source}")
+    suffix = source.suffix.lower()
+    if suffix not in {".gif", ".png", ".webp", ".mp4", ".mov", ".mkv"}:
+        raise WorkflowError("替代互动预览必须是 GIF、PNG、WebP 或常见视频文件。")
+    source_hash = file_sha256(source)
+    character_hash = str(
+        state.get("character", {}).get("candidate_sha256") or ""
+    )
+    if not character_hash:
+        raise WorkflowError("标准角色审批缺少候选哈希，不能提交互动预览。")
+    previous = state.get("interaction", {})
+    if (
+        isinstance(previous, dict)
+        and previous.get("status") == "rejected"
+        and previous.get("rejected_preview_sha256") == source_hash
+        and previous.get("rejected_character_sha256") == character_hash
+        and previous.get("rejected_mode", previous.get("mode"))
+        == interaction_mode
+    ):
+        raise WorkflowError("被否决的互动证据没有变化；请先按反馈修改再重新提交。")
+    feedback_history = []
+    if isinstance(previous, dict):
+        prior_history = previous.get("feedback_history", [])
+        if isinstance(prior_history, list):
+            feedback_history.extend(
+                item for item in prior_history if isinstance(item, dict)
+            )
+        if previous.get("status") == "rejected":
+            feedback_history.append(
+                {
+                    "mode": previous.get("rejected_mode", previous.get("mode")),
+                    "preview_sha256": previous.get("rejected_preview_sha256"),
+                    "character_sha256": previous.get("rejected_character_sha256"),
+                    "reason": previous.get("rejection_reason"),
+                    "rejected_at": previous.get("rejected_at"),
+                }
+            )
+    review_root = private_root() / "review"
+    review_root.mkdir(parents=True, exist_ok=True)
+    preview = review_root / f"interaction-preview{suffix}"
+    _backup_if_present(preview)
+    if source != preview.resolve():
+        shutil.copy2(source, preview)
+    preview_sha256 = file_sha256(preview)
+    state["interaction"] = {
+        "status": "awaiting_user_confirmation",
+        "mode": interaction_mode,
+        "preview": _relative(preview),
+        "preview_sha256": preview_sha256,
+        "character_sha256": character_hash,
+        "feedback_history": feedback_history[-20:],
+        "submitted_at": now_utc(),
+        "review_checks": [
+            "互动只表达当前声明的单一行为",
+            "角色身份、肢体和道具在整个预览中一致",
+            "循环、停留与反馈节奏自然且无跳帧",
+        ],
+    }
+    save_workflow(state, STATE_PATH)
+    return state
+
+
+def _current_interaction_submission(
+    state: dict[str, Any],
+    expected_preview_sha256: str,
+    expected_mode: str,
+) -> tuple[dict[str, Any], Path, str]:
+    """以 CAS 校验当前待确认互动、角色和磁盘预览仍是同一份证据。"""
+
+    interaction = state.get("interaction", {})
+    if (
+        not isinstance(interaction, dict)
+        or interaction.get("status") != "awaiting_user_confirmation"
+    ):
+        raise WorkflowError("当前没有等待反馈的替代互动预览。")
+    recorded_hash = str(interaction.get("preview_sha256") or "")
+    if recorded_hash != expected_preview_sha256:
+        raise WorkflowError("等待反馈的替代互动证据已切换，请重新展示最新预览。")
+    if interaction.get("mode") != expected_mode:
+        raise WorkflowError("等待反馈的替代互动模式已切换，请重新展示最新预览。")
+    preview_value = interaction.get("preview")
+    preview = (PROJECT_ROOT / str(preview_value or "")).resolve()
+    workspace_root = private_root().resolve()
+    if (
+        not preview_value
+        or not preview.is_file()
+        or (preview != workspace_root and workspace_root not in preview.parents)
+    ):
+        raise WorkflowError("替代互动预览不存在，请重新提交。")
+    if file_sha256(preview) != recorded_hash:
+        raise WorkflowError("替代互动预览已在提交后变化，请重新提交并展示。")
+    character_hash = str(
+        state.get("character", {}).get("candidate_sha256") or ""
+    )
+    if not character_hash or interaction.get("character_sha256") != character_hash:
+        raise WorkflowError("标准角色已在互动预览提交后变化，请重新制作并提交预览。")
+    return interaction, preview, character_hash
+
+
+def approve_interaction(
+    confirmed: bool,
+    *,
+    expected_preview_sha256: str,
+    expected_mode: str,
+) -> dict[str, Any]:
+    """以 CAS 确认用户实际查看的当前替代互动证据。"""
 
     if not confirmed:
         raise WorkflowError(
             "必须传入 --yes，且只能在用户查看替代互动预览后执行。"
         )
     state = require_character_approved(STATE_PATH)
-    preview = preview_path.resolve()
-    if not preview.is_file():
-        raise WorkflowError(f"替代互动预览不存在：{preview}")
-    state["interaction"] = {
-        "status": "approved",
-        "mode": mode.strip() or "custom_interaction",
-        "preview": _relative(preview),
-        "preview_sha256": file_sha256(preview),
-        "approved_asset_sha256": file_sha256(preview),
-        "user_confirmed": True,
-        "confirmation_method": "direct_user_review",
-        "approved_at": now_utc(),
-    }
+    interaction, _preview, character_hash = _current_interaction_submission(
+        state,
+        expected_preview_sha256,
+        expected_mode,
+    )
+    interaction.update(
+        {
+            "status": "approved",
+            "approved_asset_sha256": expected_preview_sha256,
+            "approved_character_sha256": character_hash,
+            "approved_mode": expected_mode,
+            "user_confirmed": True,
+            "confirmation_method": "direct_user_review",
+            "approved_at": now_utc(),
+        }
+    )
+    state["interaction"] = interaction
+    save_workflow(state, STATE_PATH)
+    return state
+
+
+def reject_interaction(
+    confirmed: bool,
+    *,
+    reason: str,
+    expected_preview_sha256: str,
+    expected_mode: str,
+) -> dict[str, Any]:
+    """以 CAS 记录用户对当前替代互动证据的否决和原始反馈。"""
+
+    if not confirmed:
+        raise WorkflowError("拒绝替代互动必须传入 --yes 并记录用户原始反馈。")
+    feedback = reason.strip()
+    if not feedback:
+        raise WorkflowError("拒绝替代互动时必须记录具体原因。")
+    state = require_character_approved(STATE_PATH)
+    interaction, _preview, character_hash = _current_interaction_submission(
+        state,
+        expected_preview_sha256,
+        expected_mode,
+    )
+    interaction.update(
+        {
+            "status": "rejected",
+            "user_confirmed": False,
+            "rejected_preview_sha256": expected_preview_sha256,
+            "rejected_character_sha256": character_hash,
+            "rejected_mode": expected_mode,
+            "rejection_reason": feedback,
+            "rejected_at": now_utc(),
+        }
+    )
+    state["interaction"] = interaction
     save_workflow(state, STATE_PATH)
     return state
 
@@ -685,13 +911,40 @@ def parse_args() -> argparse.Namespace:
     )
     approve_motion = commands.add_parser("approve-walk", help="确认走路动态预览")
     approve_motion.add_argument("--yes", action="store_true")
+    approve_motion.add_argument("--expected-preview-sha256", required=True)
+    approve_motion.add_argument("--expected-asset-sha256", required=True)
+    reject_motion = commands.add_parser("reject-walk", help="否决当前走路动态预览")
+    reject_motion.add_argument("--yes", action="store_true")
+    reject_motion.add_argument("--reason", required=True)
+    reject_motion.add_argument("--expected-preview-sha256", required=True)
+    reject_motion.add_argument("--expected-asset-sha256", required=True)
+    interaction_review = commands.add_parser(
+        "interaction-review",
+        help="提交静止或载具路线的替代互动预览并等待确认",
+    )
+    interaction_review.add_argument("--mode", required=True)
+    interaction_review.add_argument("--preview", type=Path, required=True)
     approve_interaction_command = commands.add_parser(
         "approve-interaction",
-        help="确认无需走路的自定义互动预览",
+        help="以当前证据哈希确认替代互动预览",
     )
     approve_interaction_command.add_argument("--yes", action="store_true")
-    approve_interaction_command.add_argument("--mode", required=True)
-    approve_interaction_command.add_argument("--preview", type=Path, required=True)
+    approve_interaction_command.add_argument(
+        "--expected-preview-sha256",
+        required=True,
+    )
+    approve_interaction_command.add_argument("--expected-mode", required=True)
+    reject_interaction_command = commands.add_parser(
+        "reject-interaction",
+        help="以当前证据哈希否决替代互动预览",
+    )
+    reject_interaction_command.add_argument("--yes", action="store_true")
+    reject_interaction_command.add_argument("--reason", required=True)
+    reject_interaction_command.add_argument(
+        "--expected-preview-sha256",
+        required=True,
+    )
+    reject_interaction_command.add_argument("--expected-mode", required=True)
     commands.add_parser("check-actions", help="检查是否允许批量生成动作")
     commands.add_parser("check-package", help="检查是否允许加载或打包私有桌宠")
     commands.add_parser("status", help="显示当前制作流程状态")
@@ -772,12 +1025,35 @@ def main() -> int:
         elif args.command == "walk-review":
             state = create_walk_review(args.manifest)
         elif args.command == "approve-walk":
-            state = approve_walk(args.yes)
+            state = approve_walk(
+                args.yes,
+                expected_preview_sha256=args.expected_preview_sha256,
+                expected_asset_sha256=args.expected_asset_sha256,
+            )
+        elif args.command == "reject-walk":
+            state = reject_walk(
+                args.yes,
+                reason=args.reason,
+                expected_preview_sha256=args.expected_preview_sha256,
+                expected_asset_sha256=args.expected_asset_sha256,
+            )
+        elif args.command == "interaction-review":
+            state = submit_interaction_preview(
+                mode=args.mode,
+                preview_path=args.preview,
+            )
         elif args.command == "approve-interaction":
             state = approve_interaction(
                 args.yes,
-                mode=args.mode,
-                preview_path=args.preview,
+                expected_preview_sha256=args.expected_preview_sha256,
+                expected_mode=args.expected_mode,
+            )
+        elif args.command == "reject-interaction":
+            state = reject_interaction(
+                args.yes,
+                reason=args.reason,
+                expected_preview_sha256=args.expected_preview_sha256,
+                expected_mode=args.expected_mode,
             )
         elif args.command == "check-actions":
             state = require_character_approved(STATE_PATH)

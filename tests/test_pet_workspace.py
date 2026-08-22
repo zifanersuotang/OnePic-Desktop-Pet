@@ -1,10 +1,11 @@
 """
 本模块验证多桌宠工作区初始化、素材契约检查、通用 38 帧构建器，以及配置化
-本地动作台词、养成玩法、扩展动作、可选八相位走路样式和八向视线素材的安全装配。
+本地动作台词、养成玩法、扩展动作、可选八相位走路样式、八向视线素材的安全装配，
+以及只读 Agent 控制快照对阶段、阻塞、build 取证、最终验收和唯一下一步的判断。
 
 测试只在 pytest 临时目录中生成简化透明占位图，不读取用户真实照片或视频，
 不替换当前 `user_assets/pet`，也不执行打包；同时验证 Windows 归档失败不会
-遮蔽原始构建诊断。
+遮蔽原始构建诊断；还覆盖摸头来源篡改、走路/替代互动的 CAS 反馈闭环和静止路线。
 """
 
 from __future__ import annotations
@@ -63,11 +64,6 @@ def make_complete_workspace(
         "validate_workflow_bindings",
         lambda _workspace: [],
     )
-    monkeypatch.setattr(
-        pet_workspace,
-        "require_character_approved",
-        lambda _path: {},
-    )
     source = tmp_path / f"{pet_id}-source.png"
     Image.new("RGB", (480, 640), (80, 80, 80)).save(source, "PNG")
     workspace = pet_workspace.initialize_workspace(
@@ -78,6 +74,7 @@ def make_complete_workspace(
         recommended_display_height=360,
     )
     make_pose(workspace / "candidate" / "approved.png")
+    approve_workspace_character(workspace)
     for name in pet_workspace.ACTION_NAMES:
         candidates = [
             workspace / "actions" / "candidates" / name / "v1" / f"candidate_{index:02d}.png"
@@ -93,8 +90,7 @@ def make_complete_workspace(
             checks={check: True for check in pet_workspace.ACTION_REVIEW_CHECKS},
             confirmed=True,
         )
-    make_pose(workspace / "actions" / "transparent" / "touch_soften.png")
-    make_pose(workspace / "actions" / "transparent" / "touch_return.png")
+    pet_workspace.create_touch_transition_sources(workspace)
     for index, horizontal in enumerate(
         (-4, -2, 0, 2, 4, 2, 0, -2),
         start=1,
@@ -104,6 +100,125 @@ def make_complete_workspace(
             horizontal,
         )
     return workspace
+
+
+def approve_workspace_character(workspace: Path) -> None:
+    """把测试标准角色绑定到当前候选哈希，不绕过实际工作区前置检查。"""
+
+    workflow_path = workspace / "workflow.json"
+    workflow = json.loads(workflow_path.read_text(encoding="utf-8"))
+    candidate_hash = pet_workspace.file_sha256(
+        workspace / "candidate" / "approved.png"
+    )
+    workflow["character"] = {
+        "status": "approved",
+        "user_confirmed": True,
+        "candidate_sha256": candidate_hash,
+        "approved_candidate_sha256": candidate_hash,
+    }
+    workflow_path.write_text(
+        json.dumps(workflow, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def approve_workspace_walk(workspace: Path) -> None:
+    """把测试走路门禁绑定到当前八相位素材束。"""
+
+    workflow_path = workspace / "workflow.json"
+    workflow = json.loads(workflow_path.read_text(encoding="utf-8"))
+    walk_paths = [
+        workspace / "walk" / "frames" / f"walk_{index:02d}.png"
+        for index in range(1, 9)
+    ]
+    walk_hash = pet_workspace.file_bundle_sha256(walk_paths)
+    workflow["walk"] = {
+        "status": "approved",
+        "user_confirmed": True,
+        "asset_sha256": walk_hash,
+        "approved_asset_sha256": walk_hash,
+    }
+    workflow_path.write_text(
+        json.dumps(workflow, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def write_attested_runtime(workspace: Path) -> dict[str, object]:
+    """写入与当前输入绑定的最小 runtime、QA 和 latest-build 测试证据。"""
+
+    evidence = pet_workspace.workspace_build_input_evidence(workspace)
+    build_id = "20260822T010203000000Z"
+    runtime = workspace / "runtime"
+    runtime.mkdir(parents=True, exist_ok=True)
+    runtime_frame = runtime / "idle" / "idle_01.png"
+    runtime_frame.parent.mkdir(parents=True, exist_ok=True)
+    runtime_frame.write_bytes(b"attested-runtime-frame")
+    runtime_asset_fingerprint = pet_workspace.runtime_asset_bundle_sha256(
+        runtime
+    )
+    manifest = {
+        "schema_version": 2,
+        "pet_id": json.loads(
+            (workspace / "pet-config.json").read_text(encoding="utf-8")
+        )["pet_id"],
+        "build_id": build_id,
+        "build_input_schema_version": evidence["schema_version"],
+        "build_input_fingerprint": evidence["fingerprint"],
+        "application_fingerprint": evidence["application_fingerprint"],
+        "runtime_asset_fingerprint": runtime_asset_fingerprint,
+    }
+    manifest_path = runtime / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    review = workspace / "review"
+    review.mkdir(parents=True, exist_ok=True)
+    for name in pet_workspace.REVIEW_VISUAL_ARTIFACTS:
+        (review / name).write_bytes(f"visual:{name}".encode("utf-8"))
+    review_visual_fingerprint = pet_workspace.review_visual_evidence_sha256(
+        review
+    )
+    qa = {
+        "status": "passed",
+        "build_id": build_id,
+        "build_input_schema_version": evidence["schema_version"],
+        "build_input_fingerprint": evidence["fingerprint"],
+        "application_fingerprint": evidence["application_fingerprint"],
+        "runtime_asset_fingerprint": runtime_asset_fingerprint,
+        "review_visual_fingerprint": review_visual_fingerprint,
+    }
+    qa_path = review / "assets-qa.json"
+    qa_path.write_text(
+        json.dumps(qa, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    build_review = review / "builds" / build_id
+    build_review.mkdir(parents=True, exist_ok=True)
+    for name in pet_workspace.REVIEW_VISUAL_ARTIFACTS:
+        (build_review / name).write_bytes((review / name).read_bytes())
+    (build_review / "assets-qa.json").write_text(
+        qa_path.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    latest = {
+        "pet_id": manifest["pet_id"],
+        "build_id": build_id,
+        "path": build_review.relative_to(workspace).as_posix(),
+        "build_input_schema_version": evidence["schema_version"],
+        "build_input_fingerprint": evidence["fingerprint"],
+        "application_fingerprint": evidence["application_fingerprint"],
+        "runtime_asset_fingerprint": runtime_asset_fingerprint,
+        "review_visual_fingerprint": review_visual_fingerprint,
+        "runtime_manifest_sha256": pet_workspace.file_sha256(manifest_path),
+        "assets_qa_sha256": pet_workspace.file_sha256(qa_path),
+    }
+    (review / "latest-build.json").write_text(
+        json.dumps(latest, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return evidence
 
 
 def test_alpha_mass_normalization_equalizes_different_shapes() -> None:
@@ -194,6 +309,754 @@ def test_initialize_image_workspace_creates_private_selfie(
     assert not (workspace / "candidate" / "approved.png").exists()
 
 
+def test_agent_snapshot_waits_for_style_before_character_generation(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """来源登记后必须先等待画风选择，不能直接批量生成角色或动作。"""
+
+    monkeypatch.setattr(pet_workspace, "PETS_ROOT", tmp_path / "pets")
+    source = tmp_path / "source.png"
+    Image.new("RGB", (320, 480), (80, 70, 60)).save(source, "PNG")
+    workspace = pet_workspace.initialize_workspace(
+        "agent-style",
+        display_name="Agent 画风门禁",
+        source=source,
+        selfie_frame=None,
+        recommended_display_height=220,
+    )
+
+    snapshot = pet_workspace.agent_control_snapshot(workspace)
+
+    assert snapshot["phase"] == "awaiting_character_style"
+    assert snapshot["must_pause"] is True
+    assert snapshot["allowed_next_actions"] == [
+        "choose_style_and_generate_one_character_candidate"
+    ]
+    assert snapshot["evidence"]["workflow_sha256"]
+
+
+def test_agent_snapshot_exposes_exact_next_action_and_replans(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """控制快照应随真实门禁变化，从单动作推进到走路审核和构建。"""
+
+    monkeypatch.setattr(pet_workspace, "PETS_ROOT", tmp_path / "pets")
+    source = tmp_path / "source.png"
+    Image.new("RGB", (320, 480), (80, 70, 60)).save(source, "PNG")
+    workspace = pet_workspace.initialize_workspace(
+        "agent-replan",
+        display_name="Agent 重规划",
+        source=source,
+        selfie_frame=None,
+        recommended_display_height=220,
+    )
+    make_pose(workspace / "candidate" / "approved.png")
+    approve_workspace_character(workspace)
+
+    action_snapshot = pet_workspace.agent_control_snapshot(workspace)
+    assert action_snapshot["phase"] == "action_source_review"
+    assert action_snapshot["decision"]["target"] == "wave"
+    assert action_snapshot["must_pause"] is False
+
+    workspace = make_complete_workspace(tmp_path, monkeypatch, "agent-complete")
+    walk_snapshot = pet_workspace.agent_control_snapshot(workspace)
+    assert walk_snapshot["phase"] == "walk_review_generation"
+    assert walk_snapshot["decision"]["action"] == "create_walk_review"
+
+    approve_workspace_walk(workspace)
+    build_snapshot = pet_workspace.agent_control_snapshot(workspace)
+    assert build_snapshot["phase"] == "ready_to_build"
+    assert build_snapshot["decision"]["action"] == (
+        "build_and_activate_staging"
+    )
+    assert build_snapshot["blockers"] == []
+
+
+def test_agent_snapshot_routes_stale_action_to_approved_character(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """动作入库后被替换时必须进入修复态，并回到批准角色而非残次帧。"""
+
+    workspace = make_complete_workspace(tmp_path, monkeypatch, "agent-stale")
+    Image.new("RGBA", (320, 480), (255, 0, 0, 255)).save(
+        workspace / "actions" / "transparent" / "wave.png",
+        "PNG",
+    )
+
+    snapshot = pet_workspace.agent_control_snapshot(workspace)
+
+    assert snapshot["phase"] == "action_source_repair"
+    assert snapshot["decision"]["kind"] == "repair"
+    assert snapshot["decision"]["action"] == (
+        "repair_stale_action_source_gate"
+    )
+    assert any(
+        "已在质检后被替换" in item["message"]
+        for item in snapshot["blockers"]
+    )
+
+
+def test_agent_snapshot_requires_authorized_source_even_with_candidate(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """无来源、无迁移证据时不能用一个候选文件绕过授权身份锚点。"""
+
+    monkeypatch.setattr(pet_workspace, "PETS_ROOT", tmp_path / "pets")
+    workspace = pet_workspace.initialize_workspace(
+        "agent-no-source",
+        display_name="无来源候选",
+        source=None,
+        selfie_frame=None,
+        recommended_display_height=220,
+    )
+    make_pose(workspace / "candidate" / "approved.png")
+    approve_workspace_character(workspace)
+
+    snapshot = pet_workspace.agent_control_snapshot(workspace)
+
+    assert snapshot["phase"] == "awaiting_authorized_source"
+    assert snapshot["allowed_next_actions"] == ["register_authorized_source"]
+
+    workflow_path = workspace / "workflow.json"
+    workflow = json.loads(workflow_path.read_text(encoding="utf-8"))
+    workflow["migration_evidence"] = ["x"]
+    workflow_path.write_text(
+        json.dumps(workflow, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    assert pet_workspace.agent_control_snapshot(workspace)["phase"] == (
+        "awaiting_authorized_source"
+    )
+    assert any(
+        "授权来源" in failure
+        for failure in pet_workspace.validate_workflow_bindings(workspace)
+    )
+
+
+def test_agent_snapshot_rejects_missing_or_hash_mismatched_source_reference(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """伪路径或伪哈希不得冒充已登记的授权来源。"""
+
+    monkeypatch.setattr(pet_workspace, "PETS_ROOT", tmp_path / "pets")
+    workspace = pet_workspace.initialize_workspace(
+        "agent-fake-source",
+        display_name="伪来源",
+        source=None,
+        selfie_frame=None,
+        recommended_display_height=220,
+    )
+    workflow_path = workspace / "workflow.json"
+    workflow = json.loads(workflow_path.read_text(encoding="utf-8"))
+    workflow["source"]["references"] = [
+        {
+            "path": "source/does-not-exist.png",
+            "sha256": "a" * 64,
+            "relationship": "same_subject",
+        }
+    ]
+    workflow_path.write_text(
+        json.dumps(workflow, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    assert pet_workspace.agent_control_snapshot(workspace)["phase"] == (
+        "awaiting_authorized_source"
+    )
+
+    source = workspace / "source" / "does-not-exist.png"
+    source.write_bytes(b"real-source")
+    assert pet_workspace.agent_control_snapshot(workspace)["phase"] == (
+        "awaiting_authorized_source"
+    )
+
+
+@pytest.mark.parametrize(
+    ("relative", "expected_fragment"),
+    (
+        ("workflow.json", "workflow"),
+        ("review/action-source-gate.json", "action-source"),
+    ),
+)
+def test_agent_snapshot_reports_corrupted_state_as_stable_repair(
+    tmp_path: Path,
+    monkeypatch,
+    relative: str,
+    expected_fragment: str,
+) -> None:
+    """损坏状态 JSON 应产生可恢复 blocker，而不是向上抛解析异常。"""
+
+    workspace = make_complete_workspace(tmp_path, monkeypatch, "agent-bad-json")
+    target = workspace / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("{broken", encoding="utf-8")
+
+    snapshot = pet_workspace.agent_control_snapshot(workspace)
+
+    assert snapshot["phase"] == "workspace_state_repair"
+    assert snapshot["decision"]["action"] == "repair_corrupted_workspace_state"
+    assert snapshot["decision"]["command"] is None
+    assert expected_fragment in relative
+
+
+@pytest.mark.parametrize(
+    "relative",
+    ("workflow.json", "review/action-source-gate.json"),
+)
+def test_agent_snapshot_reports_non_utf8_state_as_stable_repair(
+    tmp_path: Path,
+    monkeypatch,
+    relative: str,
+) -> None:
+    """非 UTF-8 状态文件也必须进入稳定修复态。"""
+
+    workspace = make_complete_workspace(tmp_path, monkeypatch, "agent-bad-utf8")
+    target = workspace / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"\xff\xfe\xfa")
+
+    snapshot = pet_workspace.agent_control_snapshot(workspace)
+
+    assert snapshot["phase"] == "workspace_state_repair"
+    assert snapshot["decision"]["action"] == "repair_corrupted_workspace_state"
+
+
+@pytest.mark.parametrize("payload", (b"{broken", b"\xff\xfe\xfa"))
+def test_agent_snapshot_reports_corrupted_pet_config_as_stable_repair(
+    tmp_path: Path,
+    monkeypatch,
+    payload: bytes,
+) -> None:
+    """损坏或非 UTF-8 pet-config 不得让只读控制面崩溃。"""
+
+    workspace = make_complete_workspace(tmp_path, monkeypatch, "agent-bad-config")
+    (workspace / "pet-config.json").write_bytes(payload)
+
+    snapshot = pet_workspace.agent_control_snapshot(workspace)
+
+    assert snapshot["phase"] == "workspace_state_repair"
+    assert snapshot["blockers"][0]["code"] == "pet_config_invalid"
+
+
+def test_runtime_attestation_and_final_review_close_the_agent_loop(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """最终验收必须绑定当前 build；配置变化后旧 runtime 应立即失效。"""
+
+    workspace = make_complete_workspace(tmp_path, monkeypatch, "agent-runtime")
+    approve_workspace_walk(workspace)
+    write_attested_runtime(workspace)
+
+    awaiting = pet_workspace.agent_control_snapshot(workspace)
+    assert awaiting["phase"] == "awaiting_final_visual_review"
+    assert awaiting["decision"]["action"] == (
+        "present_runtime_evidence_for_final_review"
+    )
+    assert awaiting["decision"]["command"] is None
+    assert "--build-id" in awaiting["decision"]["approval_command"]
+    assert "reject-runtime" in awaiting["decision"]["rejection_command_template"]
+    assert awaiting["decision"]["rejection_command"] is None
+    assert "user_feedback" in awaiting["decision"]["required_inputs"]
+
+    attestation = pet_workspace.inspect_runtime_build_attestation(workspace)
+    with pytest.raises(ValueError, match="build_id 已变化"):
+        pet_workspace.approve_runtime_review(
+            workspace,
+            confirmed=True,
+            expected_build_id="wrong-build",
+            expected_review_visual_fingerprint=str(
+                attestation["review_visual_fingerprint"]
+            ),
+        )
+    review = pet_workspace.approve_runtime_review(
+        workspace,
+        confirmed=True,
+        expected_build_id=str(attestation["build_id"]),
+        expected_review_visual_fingerprint=str(
+            attestation["review_visual_fingerprint"]
+        ),
+    )
+    assert review["status"] == "approved"
+    ready = pet_workspace.agent_control_snapshot(workspace)
+    assert ready["phase"] == "ready_to_release"
+    assert ready["decision"]["action"] == "release_validated_pet"
+    assert pet_workspace.current_runtime_review_status(workspace)["status"] == (
+        "passed"
+    )
+
+    config_path = workspace / "pet-config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config["recommended_display_height"] += 1
+    config_path.write_text(
+        json.dumps(config, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    stale = pet_workspace.agent_control_snapshot(workspace)
+    assert stale["phase"] == "runtime_rebuild_required"
+    assert stale["decision"]["action"] == "rebuild_attested_runtime"
+    assert pet_workspace.current_runtime_review_status(workspace)["status"] == (
+        "failed"
+    )
+
+
+def test_release_only_sharing_change_does_not_invalidate_runtime_review(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """只影响发布隐私模式的 sharing 授权不应强制重建 runtime。"""
+
+    workspace = make_complete_workspace(tmp_path, monkeypatch, "sharing-only")
+    approve_workspace_walk(workspace)
+    write_attested_runtime(workspace)
+    attestation = pet_workspace.inspect_runtime_build_attestation(workspace)
+    pet_workspace.approve_runtime_review(
+        workspace,
+        confirmed=True,
+        expected_build_id=str(attestation["build_id"]),
+        expected_review_visual_fingerprint=str(
+            attestation["review_visual_fingerprint"]
+        ),
+    )
+    config_path = workspace / "pet-config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config["sharing"] = {"selfie_approved_sha256": "f" * 64}
+    config_path.write_text(
+        json.dumps(config, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    assert pet_workspace.agent_control_snapshot(workspace)["phase"] == (
+        "ready_to_release"
+    )
+
+
+def test_inactive_approval_metadata_does_not_invalidate_runtime_review(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """未启用扩展或功能的占位审批记录不属于当前 runtime 构建输入。"""
+
+    workspace = make_complete_workspace(tmp_path, monkeypatch, "inactive-approvals")
+    approve_workspace_walk(workspace)
+    write_attested_runtime(workspace)
+    attestation = pet_workspace.inspect_runtime_build_attestation(workspace)
+    pet_workspace.approve_runtime_review(
+        workspace,
+        confirmed=True,
+        expected_build_id=str(attestation["build_id"]),
+        expected_review_visual_fingerprint=str(
+            attestation["review_visual_fingerprint"]
+        ),
+    )
+    workflow_path = workspace / "workflow.json"
+    workflow = json.loads(workflow_path.read_text(encoding="utf-8"))
+    workflow.setdefault("extension_approvals", {})["future_pack"] = {
+        "status": "not_requested",
+        "items": {},
+    }
+    workflow.setdefault("feature_status", {})["future_feature"] = {
+        "status": "not_requested"
+    }
+    workflow_path.write_text(
+        json.dumps(workflow, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    assert pet_workspace.agent_control_snapshot(workspace)["phase"] == (
+        "ready_to_release"
+    )
+
+
+def test_application_source_change_invalidates_runtime_attestation(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """审批后的应用源码/打包资源变化必须使旧 runtime 取证失效。"""
+
+    workspace = make_complete_workspace(tmp_path, monkeypatch, "app-change")
+    approve_workspace_walk(workspace)
+    write_attested_runtime(workspace)
+    monkeypatch.setattr(
+        pet_workspace,
+        "application_build_evidence",
+        lambda: {"schema_version": 1, "files": {}, "fingerprint": "0" * 64},
+    )
+
+    snapshot = pet_workspace.agent_control_snapshot(workspace)
+
+    assert snapshot["phase"] == "runtime_rebuild_required"
+    assert any(
+        "应用源码" in blocker["message"]
+        for blocker in snapshot["blockers"]
+    )
+
+
+def test_runtime_rejection_persists_feedback_and_requires_new_build(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """最终视觉否决必须绑定当前 build，并进入修订态而非再次索要批准。"""
+
+    workspace = make_complete_workspace(tmp_path, monkeypatch, "runtime-reject")
+    approve_workspace_walk(workspace)
+    write_attested_runtime(workspace)
+    attestation = pet_workspace.inspect_runtime_build_attestation(workspace)
+    rejected = pet_workspace.reject_runtime_review(
+        workspace,
+        confirmed=True,
+        reason="摸头回弹太突然",
+        expected_build_id=str(attestation["build_id"]),
+        expected_review_visual_fingerprint=str(
+            attestation["review_visual_fingerprint"]
+        ),
+    )
+
+    assert rejected["status"] == "rejected"
+    snapshot = pet_workspace.agent_control_snapshot(workspace)
+    assert snapshot["phase"] == "runtime_revision_required"
+    assert "摸头回弹太突然" in snapshot["blockers"][0]["message"]
+
+
+def test_pending_walk_tamper_invalidates_approval_command(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """展示后的八帧变化必须撤销旧 CAS 命令并要求生成新 GIF。"""
+
+    workspace = make_complete_workspace(tmp_path, monkeypatch, "pending-walk")
+    walk_paths = [
+        workspace / "walk" / "frames" / f"walk_{index:02d}.png"
+        for index in range(1, 9)
+    ]
+    preview = workspace / "review" / "walk-user-review.gif"
+    Image.new("RGB", (32, 32), "white").save(preview, "GIF")
+    workflow_path = workspace / "workflow.json"
+    workflow = json.loads(workflow_path.read_text(encoding="utf-8"))
+    workflow["walk"] = {
+        "status": "awaiting_user_confirmation",
+        "preview": preview.relative_to(pet_workspace.PROJECT_ROOT).as_posix(),
+        "preview_sha256": pet_workspace.file_sha256(preview),
+        "asset_sha256": pet_workspace.file_bundle_sha256(walk_paths),
+    }
+    workflow_path.write_text(
+        json.dumps(workflow, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    awaiting = pet_workspace.agent_control_snapshot(workspace)
+    assert awaiting["phase"] == "awaiting_walk_approval"
+    assert awaiting["decision"]["approval_command"]
+    walk_paths[0].write_bytes(walk_paths[0].read_bytes() + b"tampered")
+
+    stale = pet_workspace.agent_control_snapshot(workspace)
+    assert stale["phase"] == "walk_review_generation"
+    assert stale["decision"]["approval_command"] is None
+
+
+def test_empty_runtime_manifest_and_old_qa_never_reach_final_review(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """仅有空 manifest 与旧 passed QA 不能冒充当前成功构建。"""
+
+    workspace = make_complete_workspace(tmp_path, monkeypatch, "agent-old-runtime")
+    approve_workspace_walk(workspace)
+    runtime = workspace / "runtime"
+    runtime.mkdir(parents=True, exist_ok=True)
+    (runtime / "manifest.json").write_text("{}\n", encoding="utf-8")
+    review = workspace / "review"
+    (review / "assets-qa.json").write_text(
+        '{"status":"passed"}\n',
+        encoding="utf-8",
+    )
+
+    snapshot = pet_workspace.agent_control_snapshot(workspace)
+
+    assert snapshot["phase"] == "runtime_rebuild_required"
+    assert snapshot["phase"] != "awaiting_final_visual_review"
+
+
+@pytest.mark.parametrize(
+    "relative",
+    (
+        "runtime/idle/idle_01.png",
+        "review/walk-runtime-preview.gif",
+    ),
+)
+def test_runtime_or_visual_evidence_tampering_invalidates_final_review(
+    tmp_path: Path,
+    monkeypatch,
+    relative: str,
+) -> None:
+    """运行帧或用户查看证据被替换后，旧 build 验收不得继续放行。"""
+
+    workspace = make_complete_workspace(tmp_path, monkeypatch, "agent-tamper")
+    approve_workspace_walk(workspace)
+    write_attested_runtime(workspace)
+    attestation = pet_workspace.inspect_runtime_build_attestation(workspace)
+    pet_workspace.approve_runtime_review(
+        workspace,
+        confirmed=True,
+        expected_build_id=str(attestation["build_id"]),
+        expected_review_visual_fingerprint=str(
+            attestation["review_visual_fingerprint"]
+        ),
+    )
+    target = workspace / relative
+    target.write_bytes(target.read_bytes() + b"tampered")
+
+    snapshot = pet_workspace.agent_control_snapshot(workspace)
+
+    assert snapshot["phase"] == "runtime_rebuild_required"
+    assert pet_workspace.current_runtime_review_status(workspace)["status"] == (
+        "failed"
+    )
+
+
+@pytest.mark.parametrize("retain_unapproved_walk_frames", [False, True])
+def test_approved_static_interaction_builds_stationary_runtime_without_approved_walk(
+    tmp_path: Path,
+    monkeypatch,
+    retain_unapproved_walk_frames: bool,
+) -> None:
+    """静止互动审批必须忽略缺失或残留但未审批的走路帧。"""
+
+    workspace = make_complete_workspace(tmp_path, monkeypatch, "static-route")
+    config_path = workspace / "pet-config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config["pet_mode"] = "static"
+    config_path.write_text(
+        json.dumps(config, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    if not retain_unapproved_walk_frames:
+        for path in (workspace / "walk" / "frames").glob("walk_*.png"):
+            path.unlink()
+    preview = workspace / "review" / "static-interaction.gif"
+    Image.new("RGB", (32, 32), "white").save(preview, "GIF")
+    workflow_path = workspace / "workflow.json"
+    workflow = json.loads(workflow_path.read_text(encoding="utf-8"))
+    preview_hash = pet_workspace.file_sha256(preview)
+    character_hash = workflow["character"]["candidate_sha256"]
+    workflow["interaction"] = {
+        "status": "approved",
+        "mode": "stationary_character",
+        "approved_mode": "stationary_character",
+        "preview": preview.relative_to(pet_workspace.PROJECT_ROOT).as_posix(),
+        "preview_sha256": preview_hash,
+        "approved_asset_sha256": preview_hash,
+        "character_sha256": character_hash,
+        "approved_character_sha256": character_hash,
+        "user_confirmed": True,
+    }
+    workflow_path.write_text(
+        json.dumps(workflow, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    snapshot = pet_workspace.agent_control_snapshot(workspace)
+    assert snapshot["phase"] == "ready_to_build"
+    runtime, report = build_pet_workspace.assemble_workspace(workspace)
+    manifest = json.loads(
+        (runtime / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert report["status"] == "passed"
+    assert manifest["stationary"] is True
+    assert manifest["motion_source"] == "approved_interaction_fallback"
+    if retain_unapproved_walk_frames:
+        make_walk(workspace / "walk" / "frames" / "walk_01.png", 7)
+        assert pet_workspace.inspect_runtime_build_attestation(workspace)[
+            "status"
+        ] == "passed"
+
+
+@pytest.mark.parametrize("pet_mode", ["static", "vehicle-seated"])
+def test_agent_control_closes_interaction_preview_feedback_loop(
+    tmp_path: Path,
+    monkeypatch,
+    pet_mode: str,
+) -> None:
+    """静态与载具路线必须经历提交、等待、否决、重提和批准的完整闭环。"""
+
+    workspace = make_complete_workspace(
+        tmp_path,
+        monkeypatch,
+        f"interaction-loop-{pet_mode}",
+    )
+    config_path = workspace / "pet-config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config["pet_mode"] = pet_mode
+    config_path.write_text(
+        json.dumps(config, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    first = pet_workspace.agent_control_snapshot(workspace)
+    assert first["phase"] == "interaction_preview_generation"
+    assert first["decision"]["action"] == (
+        "create_and_submit_interaction_preview"
+    )
+    assert first["decision"]["command"] is None
+    assert "{preview_path}" in first["decision"]["command_template"]
+    assert "preview_path" in first["decision"]["required_inputs"]
+
+    preview = workspace / "review" / "interaction-preview.gif"
+    Image.new("RGB", (32, 32), "white").save(preview, "GIF")
+    workflow_path = workspace / "workflow.json"
+    workflow = json.loads(workflow_path.read_text(encoding="utf-8"))
+    character_hash = workflow["character"]["candidate_sha256"]
+    preview_hash = pet_workspace.file_sha256(preview)
+    workflow["interaction"] = {
+        "status": "awaiting_user_confirmation",
+        "mode": "stationary_character",
+        "preview": preview.relative_to(pet_workspace.PROJECT_ROOT).as_posix(),
+        "preview_sha256": preview_hash,
+        "character_sha256": character_hash,
+    }
+    workflow_path.write_text(
+        json.dumps(workflow, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    pending = pet_workspace.agent_control_snapshot(workspace)
+    assert pending["phase"] == "awaiting_interaction_approval"
+    assert "approve-interaction" in pending["decision"]["approval_command"]
+    assert "reject-interaction" in pending["decision"][
+        "rejection_command_template"
+    ]
+    assert pending["decision"]["rejection_command"] is None
+    assert preview_hash in pending["decision"]["approval_command"]
+
+    workflow["interaction"].update(
+        {
+            "status": "rejected",
+            "user_confirmed": False,
+            "rejected_preview_sha256": preview_hash,
+            "rejected_character_sha256": character_hash,
+            "rejected_mode": "stationary_character",
+            "rejection_reason": "循环末尾有跳帧",
+        }
+    )
+    workflow_path.write_text(
+        json.dumps(workflow, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    rejected = pet_workspace.agent_control_snapshot(workspace)
+    assert rejected["phase"] == "interaction_revision_required"
+    assert rejected["blockers"][0]["message"] == "循环末尾有跳帧"
+
+    Image.new("RGB", (32, 32), "black").save(preview, "GIF")
+    changed = pet_workspace.agent_control_snapshot(workspace)
+    assert changed["phase"] == "interaction_preview_generation"
+    new_hash = pet_workspace.file_sha256(preview)
+    workflow["interaction"] = {
+        "status": "awaiting_user_confirmation",
+        "mode": "stationary_character",
+        "preview": preview.relative_to(pet_workspace.PROJECT_ROOT).as_posix(),
+        "preview_sha256": new_hash,
+        "character_sha256": character_hash,
+    }
+    workflow_path.write_text(
+        json.dumps(workflow, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    assert pet_workspace.agent_control_snapshot(workspace)["phase"] == (
+        "awaiting_interaction_approval"
+    )
+
+    workflow["interaction"].update(
+        {
+            "status": "approved",
+            "user_confirmed": True,
+            "approved_asset_sha256": new_hash,
+            "approved_character_sha256": character_hash,
+            "approved_mode": "stationary_character",
+        }
+    )
+    workflow_path.write_text(
+        json.dumps(workflow, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    assert pet_workspace.agent_control_snapshot(workspace)["phase"] == (
+        "ready_to_build"
+    )
+
+
+@pytest.mark.parametrize("pet_mode", ["full-body", "animal"])
+def test_full_body_pet_cannot_replace_walk_with_static_interaction(
+    tmp_path: Path,
+    monkeypatch,
+    pet_mode: str,
+) -> None:
+    """完整全身或动物项目不能用静止互动审批绕过八相位走路门禁。"""
+
+    workspace = make_complete_workspace(
+        tmp_path,
+        monkeypatch,
+        f"walk-only-{pet_mode}",
+    )
+    config_path = workspace / "pet-config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config["pet_mode"] = pet_mode
+    config_path.write_text(
+        json.dumps(config, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    for path in (workspace / "walk" / "frames").glob("walk_*.png"):
+        path.unlink()
+    preview = workspace / "review" / "static-interaction.gif"
+    Image.new("RGB", (32, 32), "white").save(preview, "GIF")
+    workflow_path = workspace / "workflow.json"
+    workflow = json.loads(workflow_path.read_text(encoding="utf-8"))
+    preview_hash = pet_workspace.file_sha256(preview)
+    character_hash = workflow["character"]["candidate_sha256"]
+    workflow["interaction"] = {
+        "status": "approved",
+        "mode": "stationary_character",
+        "approved_mode": "stationary_character",
+        "preview": preview.relative_to(pet_workspace.PROJECT_ROOT).as_posix(),
+        "preview_sha256": preview_hash,
+        "approved_asset_sha256": preview_hash,
+        "character_sha256": character_hash,
+        "approved_character_sha256": character_hash,
+        "user_confirmed": True,
+    }
+    workflow_path.write_text(
+        json.dumps(workflow, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    assert pet_workspace.agent_control_snapshot(workspace)["phase"] == (
+        "walk_generation"
+    )
+    for index, horizontal in enumerate(
+        (-4, -2, 0, 2, 4, 2, 0, -2),
+        start=1,
+    ):
+        make_walk(
+            workspace / "walk" / "frames" / f"walk_{index:02d}.png",
+            horizontal,
+        )
+    assert pet_workspace.agent_control_snapshot(workspace)["phase"] == (
+        "walk_review_generation"
+    )
+
+    failures = pet_workspace.validate_workflow_bindings(workspace)
+
+    assert any("pet_mode" in failure for failure in failures)
+    monkeypatch.setattr(
+        build_pet_workspace,
+        "validate_workflow_bindings",
+        pet_workspace.validate_workflow_bindings,
+    )
+    with pytest.raises(ValueError):
+        build_pet_workspace.assemble_workspace(workspace)
+
+
 def test_action_source_review_rejects_failed_limb_integrity(
     tmp_path: Path,
     monkeypatch,
@@ -201,7 +1064,6 @@ def test_action_source_review_rejects_failed_limb_integrity(
     """四手、断肢或粘连道具任一失败时都不得把候选写入正式动作。"""
 
     monkeypatch.setattr(pet_workspace, "PETS_ROOT", tmp_path / "pets")
-    monkeypatch.setattr(pet_workspace, "require_character_approved", lambda _path: {})
     workspace = pet_workspace.initialize_workspace(
         "limb-gate-pet",
         display_name="肢体门禁",
@@ -210,6 +1072,7 @@ def test_action_source_review_rejects_failed_limb_integrity(
         recommended_display_height=220,
     )
     make_pose(workspace / "candidate" / "approved.png")
+    approve_workspace_character(workspace)
     candidates = [
         workspace / "actions" / "candidates" / "wave" / "v1" / f"candidate_{index:02d}.png"
         for index in (1, 2)
@@ -327,6 +1190,8 @@ def test_walk_review_is_available_before_runtime_build(
         selfie_frame=None,
         recommended_display_height=220,
     )
+    make_pose(workspace / "candidate" / "approved.png")
+    approve_workspace_character(workspace)
     for index, horizontal in enumerate((-4, -2, 0, 2, 4, 2, 0, -2), start=1):
         make_walk(
             workspace / "walk" / "frames" / f"walk_{index:02d}.png",
@@ -339,13 +1204,44 @@ def test_walk_review_is_available_before_runtime_build(
         preview = tmp_path / "user_assets" / "review" / "walk-preview.gif"
         preview.parent.mkdir(parents=True, exist_ok=True)
         Image.new("RGB", (32, 32), "white").save(preview, "GIF")
-        return {"walk": {"preview": "user_assets/review/walk-preview.gif"}}
+        return {
+            "walk": {
+                "status": "awaiting_user_confirmation",
+                "preview": "user_assets/review/walk-preview.gif",
+                "asset_sha256": "test-walk-bundle",
+            }
+        }
 
     monkeypatch.setattr(onepic_workflow, "create_walk_review", fake_review)
     preview = pet_workspace.create_workspace_walk_review(workspace)
 
     assert preview == workspace / "review" / "walk-user-review.gif"
     assert preview.is_file()
+    workflow = json.loads(
+        (workspace / "workflow.json").read_text(encoding="utf-8")
+    )
+    assert workflow["walk"]["preview"] == (
+        "pets/walk-review-pet/review/walk-user-review.gif"
+    )
+    assert workflow["walk"]["preview_sha256"] == pet_workspace.file_sha256(
+        preview
+    )
+    monkeypatch.setattr(onepic_workflow, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(
+        onepic_workflow,
+        "STATE_PATH",
+        workspace / "workflow.json",
+    )
+    Image.new("RGB", (32, 32), "black").save(preview, "GIF")
+    with pytest.raises(
+        onepic_workflow.WorkflowError,
+        match="预览已在提交后变化",
+    ):
+        onepic_workflow.approve_walk(
+            True,
+            expected_preview_sha256=workflow["walk"]["preview_sha256"],
+            expected_asset_sha256=workflow["walk"]["asset_sha256"],
+        )
     assert not (workspace / "runtime" / "manifest.json").exists()
 
 
@@ -364,24 +1260,8 @@ def test_optional_selfie_activation_clears_stale_photo_and_rollback_restores_it(
         encoding="utf-8",
     )
     (workspace / "source" / "selfie.png").unlink()
-    review = workspace / "review"
-    (review / "assets-qa.json").write_text(
-        '{"status":"passed"}\n',
-        encoding="utf-8",
-    )
+    write_attested_runtime(workspace)
     runtime = workspace / "runtime"
-    runtime.mkdir(exist_ok=True)
-    (runtime / "manifest.json").write_text(
-        json.dumps(
-            {
-                "pet_id": "optional-selfie",
-                "display_name": "新宠物",
-                "total_frame_count": 40,
-            }
-        )
-        + "\n",
-        encoding="utf-8",
-    )
 
     user_root = tmp_path / "user_assets"
     active_pet = user_root / "pet"
@@ -417,6 +1297,29 @@ def test_optional_selfie_activation_clears_stale_photo_and_rollback_restores_it(
     assert json.loads(
         (active_pet / "manifest.json").read_text(encoding="utf-8")
     )["pet_id"] == "old-pet"
+
+
+def test_activation_rejects_stale_attested_runtime(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """当前输入变化后，旧 passed QA 不能通过 activate-existing 激活。"""
+
+    workspace = make_complete_workspace(tmp_path, monkeypatch, "stale-activation")
+    write_attested_runtime(workspace)
+    config_path = workspace / "pet-config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config["recommended_display_height"] += 1
+    config_path.write_text(
+        json.dumps(config, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="构建取证未通过"):
+        build_pet_workspace.activate_workspace(
+            workspace,
+            workspace / "runtime",
+        )
 
 
 def test_generic_new_pet_builder_creates_default_40_frames_and_reviews(
@@ -919,7 +1822,12 @@ def test_new_pet_missing_default_touch_frame_fails_before_activation(
     workspace = make_complete_workspace(tmp_path, monkeypatch, "missing-touch-pet")
     (workspace / "actions" / "transparent" / "touch_return.png").unlink()
 
-    with pytest.raises(ValueError, match="默认摸头方案要求 2 张过渡帧"):
+    preflight_failures = pet_workspace.validate_required_touch_transitions(
+        workspace
+    )
+    assert any("touch_return" in item for item in preflight_failures)
+
+    with pytest.raises(ValueError, match="摸头过渡帧派生证据无效"):
         build_pet_workspace.assemble_workspace(workspace)
     assert not (workspace / "runtime" / "manifest.json").exists()
 
@@ -931,7 +1839,14 @@ def test_failed_build_archive_error_preserves_original_diagnostic(
     """Windows 拒绝 staging 改名时仍应报告真正的素材错误。"""
 
     workspace = make_complete_workspace(tmp_path, monkeypatch, "locked-staging-pet")
-    (workspace / "actions" / "transparent" / "touch_return.png").unlink()
+    monkeypatch.setattr(
+        build_pet_workspace,
+        "build_walk_quality_report",
+        lambda _frames, _config: {
+            "status": "failed",
+            "failures": ["人工注入失败"],
+        },
+    )
     original_rename = Path.rename
 
     def reject_failed_build_archive(self: Path, target: Path) -> Path:
@@ -941,7 +1856,7 @@ def test_failed_build_archive_error_preserves_original_diagnostic(
 
     monkeypatch.setattr(Path, "rename", reject_failed_build_archive)
 
-    with pytest.raises(ValueError, match="默认摸头方案要求 2 张过渡帧"):
+    with pytest.raises(ValueError, match="人工注入失败"):
         build_pet_workspace.assemble_workspace(workspace)
     markers = list((workspace / "failed-builds").glob("*.archive-error.txt"))
     assert len(markers) == 1
@@ -966,12 +1881,6 @@ def test_touch_transition_sources_reuse_approved_frames_deterministically(
             "happy": action_root / "happy.png",
         }.items()
     }
-    monkeypatch.setattr(
-        pet_workspace,
-        "require_character_approved",
-        lambda _path: {},
-    )
-
     report = pet_workspace.create_touch_transition_sources(workspace)
 
     assert report["status"] == "created"
@@ -994,6 +1903,47 @@ def test_touch_transition_sources_reuse_approved_frames_deterministically(
             "happy": action_root / "happy.png",
         }.items()
     }
+    assert pet_workspace.validate_required_touch_transitions(workspace) == []
+
+
+def test_touch_transition_sources_become_stale_after_happy_action_changes(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """重新批准开心动作后，旧摸头过渡图必须回到确定性重生成阶段。"""
+
+    workspace = make_complete_workspace(tmp_path, monkeypatch, "touch-stale-pet")
+    candidates = [
+        workspace
+        / "actions"
+        / "candidates"
+        / "happy"
+        / "v2"
+        / f"candidate_{index:02d}.png"
+        for index in (1, 2)
+    ]
+    for index, path in enumerate(candidates):
+        make_pose(path)
+        with Image.open(path) as image:
+            changed = image.convert("RGBA")
+        ImageDraw.Draw(changed).rectangle(
+            (20 + index * 5, 20, 36 + index * 5, 36),
+            fill=(220, 40, 80, 255),
+        )
+        changed.save(path, "PNG")
+    pet_workspace.record_action_source_review(
+        workspace,
+        action="happy",
+        candidates=candidates,
+        selected=candidates[0],
+        checks={check: True for check in pet_workspace.ACTION_REVIEW_CHECKS},
+        confirmed=True,
+    )
+
+    failures = pet_workspace.validate_required_touch_transitions(workspace)
+    assert any("当前来源：happy" in item for item in failures)
+    snapshot = pet_workspace.agent_control_snapshot(workspace)
+    assert snapshot["phase"] == "touch_transition_generation"
 
 
 def test_failed_staging_preserves_last_runtime_and_is_quarantined(
@@ -1003,6 +1953,7 @@ def test_failed_staging_preserves_last_runtime_and_is_quarantined(
     """QA 失败不得替换最近可用 runtime，失败 staging 必须可审计。"""
 
     workspace = make_complete_workspace(tmp_path, monkeypatch, "failed-pet")
+    approve_workspace_walk(workspace)
     old_runtime = workspace / "runtime"
     (old_runtime / "sentinel.txt").write_text("last-known-good", encoding="utf-8")
     monkeypatch.setattr(
@@ -1026,6 +1977,96 @@ def test_failed_staging_preserves_last_runtime_and_is_quarantined(
     failed = list((workspace / "failed-builds").iterdir())
     assert len(failed) == 1
     assert (failed[0] / "review" / "assets-qa.json").is_file()
+    latest_failure = workspace / "review" / "latest-failure.json"
+    assert latest_failure.is_file()
+    snapshot = pet_workspace.agent_control_snapshot(workspace)
+    assert snapshot["phase"] == "build_failure_recovery"
+    assert snapshot["decision"]["action"] == (
+        "inspect_and_repair_latest_build_failure"
+    )
+    assert snapshot["decision"]["command"] is None
+    assert "{diagnostic_reason}" in snapshot["decision"][
+        "recovery_command_template"
+    ]
+    assert snapshot["decision"]["recovery_command"] is None
+    failure = json.loads(latest_failure.read_text(encoding="utf-8"))
+    acknowledgement = pet_workspace.acknowledge_build_failure(
+        workspace,
+        confirmed=True,
+        build_id=failure["build_id"],
+        build_input_fingerprint=failure["build_input_fingerprint"],
+        classification="transient",
+        reason="测试已确认这是人工注入的瞬态 QA 故障",
+    )
+    assert acknowledgement["status"] == "acknowledged"
+    assert not latest_failure.exists()
+    assert pet_workspace.agent_control_snapshot(workspace)["phase"] == (
+        "ready_to_build"
+    )
+
+
+def test_pre_staging_recipe_failure_is_persisted_for_replanning(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """配方加载等 staging 前失败也不得让控制面盲目返回同一构建命令。"""
+
+    workspace = make_complete_workspace(tmp_path, monkeypatch, "missing-recipe")
+    approve_workspace_walk(workspace)
+    config_path = workspace / "pet-config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config["animation_recipe"] = "config/missing-audit-recipe.json"
+    config_path.write_text(
+        json.dumps(config, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(Exception, match="missing-audit-recipe"):
+        build_pet_workspace.assemble_workspace(workspace)
+
+    failure = json.loads(
+        (workspace / "review" / "latest-failure.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert failure["build_input_fingerprint"]
+    snapshot = pet_workspace.agent_control_snapshot(workspace)
+    assert snapshot["phase"] == "build_failure_recovery"
+    assert snapshot["decision"]["action"] != "build_and_activate_staging"
+
+
+def test_missing_application_input_returns_repair_phase_after_null_failure(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """应用取证缺失且失败指纹为空时，agent-status 也必须稳定返回修复动作。"""
+
+    workspace = make_complete_workspace(tmp_path, monkeypatch, "missing-app-input")
+    approve_workspace_walk(workspace)
+    (workspace / "review" / "latest-failure.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "pet_id": "missing-app-input",
+                "build_id": "failed-before-fingerprint",
+                "build_input_fingerprint": None,
+                "error": "application evidence missing",
+            }
+        ),
+        encoding="utf-8",
+    )
+    missing_application = tmp_path / "missing-application-root"
+    missing_application.mkdir()
+    monkeypatch.setattr(pet_workspace, "APPLICATION_ROOT", missing_application)
+
+    snapshot = pet_workspace.agent_control_snapshot(workspace)
+
+    assert snapshot["phase"] == "build_input_repair"
+    assert snapshot["decision"]["action"] == (
+        "repair_missing_or_invalid_build_input"
+    )
+    assert snapshot["decision"]["command"] is None
+    assert snapshot["observation"]["build_input_status"] == "failed"
 
 
 def test_existing_38_frame_project_migrates_with_material_bindings(
