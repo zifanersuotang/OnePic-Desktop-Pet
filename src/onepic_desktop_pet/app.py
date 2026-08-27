@@ -1,12 +1,18 @@
 """
-本模块管理桌面宠物应用生命周期、系统托盘菜单和退出时的位置保存。
+本模块管理桌面宠物应用生命周期、系统托盘菜单和退出时的用户偏好保存。
 
 职责范围：
 - 创建或复用 QApplication；
 - 在创建应用前启用适合不同显示器缩放比例的高 DPI 舍入策略；
 - 创建 PetWindow 和 QSystemTrayIcon；
+- 创建可选智能陪伴控制器，把档案、历史、计时工具、小游戏和用户主动配置的聊天
+  接到现有窗口；陪伴数据目录不可写或陪伴标识无效时保持基础桌宠可运行，
+  并在托盘显示不含异常细节的不可用提示；
+- 创建可选休息提醒控制器，把健康周期、角色番茄钟和持久操作卡接入同一托盘；
+  提醒配置错误时基础桌宠仍可运行；
 - 连接显示、隐藏、暂停跑动、互动和退出动作；
-- 退出前将窗口位置和用户选择的尺寸写入设置文件；
+- 退出前将窗口位置、尺寸、可选活动区域、走路样式、自定义台词和按宠物隔离的
+  养成状态写入设置文件；
 - 为自动验证提供定时退出的 smoke-test 参数。
 
 Agent 快速定位：
@@ -21,6 +27,7 @@ Agent 快速定位：
 
 from __future__ import annotations
 
+import sqlite3
 import sys
 
 from PySide6.QtCore import Qt, QTimer
@@ -28,6 +35,8 @@ from PySide6.QtGui import QAction, QGuiApplication, QIcon
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from .config import PetSettings, load_settings, save_settings
+from .break_reminder_ui import BreakReminderController
+from .companion.ui import CompanionController
 from .resources import resource_path
 from .window import PetWindow
 
@@ -45,6 +54,27 @@ class DesktopPetApplication:
         self.qt_app.setQuitOnLastWindowClosed(False)
         self.settings = settings or load_settings()
         self.window = PetWindow(self.settings)
+        self.break_reminders: BreakReminderController | None = None
+        self.break_reminder_unavailable_notice: str | None = None
+        try:
+            self.break_reminders = BreakReminderController(self.window)
+        except (OSError, ValueError):
+            self.break_reminders = None
+            self.break_reminder_unavailable_notice = (
+                "休息提醒配置不可用（基础桌宠仍可运行）"
+            )
+        self.window.attach_break_reminder_controller(self.break_reminders)
+        self.companion: CompanionController | None = None
+        self.companion_unavailable_notice: str | None = None
+        try:
+            self.companion = CompanionController(self.window)
+        except (OSError, sqlite3.DatabaseError, ValueError):
+            # 陪伴层属于可选功能；数据或标识无效时不得拖垮基础桌宠。
+            self.companion = None
+            self.companion_unavailable_notice = (
+                "智能陪伴不可用（请重启或检查本地数据/宠物 ID）"
+            )
+        self.window.attach_companion_controller(self.companion)
         self.window.quit_requested.connect(self.quit)
         self.tray = self._create_tray()
 
@@ -67,6 +97,27 @@ class DesktopPetApplication:
         selfie_action = QAction("自拍一下", menu)
         selfie_action.triggered.connect(self.window.trigger_selfie)
         menu.addAction(selfie_action)
+
+        if self.companion is not None:
+            companion_action = QAction("智能陪伴中心", menu)
+            companion_action.triggered.connect(
+                lambda _checked=False: self.companion.open_center()
+            )
+            menu.addAction(companion_action)
+        elif self.companion_unavailable_notice:
+            unavailable_action = QAction(self.companion_unavailable_notice, menu)
+            unavailable_action.setEnabled(False)
+            menu.addAction(unavailable_action)
+
+        if self.break_reminders is not None:
+            self.break_reminders.populate_menu(menu)
+        elif self.break_reminder_unavailable_notice:
+            unavailable_action = QAction(
+                self.break_reminder_unavailable_notice,
+                menu,
+            )
+            unavailable_action.setEnabled(False)
+            menu.addAction(unavailable_action)
 
         pause_action = QAction("暂停/恢复跑动", menu)
         pause_action.triggered.connect(
@@ -120,6 +171,11 @@ class DesktopPetApplication:
 
         self.settings.start_x = self.window.x()
         self.settings.start_y = self.window.y()
+        self.window.export_care_state()
+        if self.companion is not None:
+            self.companion.shutdown()
+        if self.break_reminders is not None:
+            self.break_reminders.shutdown()
         try:
             save_settings(self.settings)
         finally:

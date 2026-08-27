@@ -1,13 +1,16 @@
 # 用户私有素材
 
-这里保存尚未决定是否公开的原图、标准角色候选、确认状态、动作预览和派生角色素材。
+这里保存未获公开授权的原图、标准角色候选、动作、审批状态、运行版本和备份。
+每只宠物必须使用独立目录：
 
-推荐先运行：
-
-```powershell
-.\scripts\start_onepic.ps1 -SourceImage "图片路径"
+```text
+user_assets/pets/<pet-id>/
 ```
 
-脚本会保留 `source/original.*`，并将同一张原图按原始像素尺寸写为 `selfie.png`。`workflow.json` 记录标准角色和走路是否得到用户确认，`review/` 保存需要查看的候选图和 GIF。
+先运行 `scripts/new_pet.ps1` 建立工作区，再按 `workflow.json` 完成标准角色、
+基础动作、走路或替代互动及所选扩展包的哈希审批。当前激活版本位于
+`user_assets/pet/`，`active-pet.json` 只保存当前宠物指针。
 
-本目录中除本说明外的内容默认被 `.gitignore` 忽略。虚拟角色或其他拥有公开授权的素材可以在确认授权条款后复制到公开演示目录；不要直接取消整个目录的忽略规则。
+本目录除本说明外默认被 `.gitignore` 忽略。正式分享包只能通过
+`scripts/release_pet.ps1` 创建；原图、视频、候选、草稿、备份、本机设置和未明确
+许可的自拍不得进入 Git 或分享暂存区。

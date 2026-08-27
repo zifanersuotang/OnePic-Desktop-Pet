@@ -6,10 +6,22 @@ if ($env:OS -ne "Windows_NT") {
 }
 
 $pythonCommand = $null
-if (Get-Command py -ErrorAction SilentlyContinue) {
-    & py -3.12 --version *> $null
-    if ($LASTEXITCODE -eq 0) {
-        $pythonCommand = "py -3.12"
+$projectRoot = Split-Path -Parent $PSScriptRoot
+$venvPython = Join-Path $projectRoot ".venv\Scripts\python.exe"
+if (Test-Path -LiteralPath $venvPython) {
+    $version = & $venvPython -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')"
+    if ($version -eq "3.12") {
+        $pythonCommand = $venvPython
+    }
+}
+if (-not $pythonCommand -and (Get-Command py -ErrorAction SilentlyContinue)) {
+    try {
+        & py -3.12 --version *> $null
+        if ($LASTEXITCODE -eq 0) {
+            $pythonCommand = "py -3.12"
+        }
+    } catch {
+        $pythonCommand = $null
     }
 }
 if (-not $pythonCommand -and (Get-Command python -ErrorAction SilentlyContinue)) {
