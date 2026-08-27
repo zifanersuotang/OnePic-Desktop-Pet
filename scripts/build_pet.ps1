@@ -33,11 +33,13 @@ $savedUserRoot = $env:ONEPIC_USER_ROOT
 $savedSettingsRoot = $env:ONEPIC_SETTINGS_DIR
 $savedLocalAppData = $env:LOCALAPPDATA
 $savedTestsPassed = $env:ONEPIC_TESTS_PASSED
-$testArguments = @("-UnitOnly")
-if (-not [string]::IsNullOrWhiteSpace($TestReportPath)) {
-    $testArguments += @("-ReportPath", $TestReportPath)
+$testParameters = @{
+    UnitOnly = $true
 }
-& "$PSScriptRoot\test.ps1" @testArguments
+if (-not [string]::IsNullOrWhiteSpace($TestReportPath)) {
+    $testParameters["ReportPath"] = $TestReportPath
+}
+& "$PSScriptRoot\test.ps1" @testParameters
 $testExit = $LASTEXITCODE
 if ($null -eq $savedUserRoot) { Remove-Item Env:ONEPIC_USER_ROOT -ErrorAction SilentlyContinue } else { $env:ONEPIC_USER_ROOT = $savedUserRoot }
 if ($null -eq $savedSettingsRoot) { Remove-Item Env:ONEPIC_SETTINGS_DIR -ErrorAction SilentlyContinue } else { $env:ONEPIC_SETTINGS_DIR = $savedSettingsRoot }

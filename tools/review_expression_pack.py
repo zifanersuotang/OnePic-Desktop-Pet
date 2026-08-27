@@ -63,6 +63,14 @@ def flatten(image: Image.Image, size: tuple[int, int]) -> Image.Image:
     return board
 
 
+def flatten_for_gif(image: Image.Image) -> Image.Image:
+    """在固定白底上合成 GIF 帧，避免透明调色板误伤肤色像素。"""
+
+    background = Image.new("RGBA", image.size, "white")
+    background.alpha_composite(image.convert("RGBA"))
+    return background.convert("RGB")
+
+
 def labeled_grid(
     frames: list[tuple[str, Image.Image]],
     *,
@@ -130,7 +138,7 @@ def main() -> int:
     flicker_path = args.review_dir / f"{args.pack_name}-flicker-test.gif"
     report_path = args.review_dir / f"{args.pack_name}-report.json"
 
-    gif_frames = [image for _, image in frames]
+    gif_frames = [flatten_for_gif(image) for _, image in frames]
     gif_frames[0].save(
         preview_path,
         save_all=True,

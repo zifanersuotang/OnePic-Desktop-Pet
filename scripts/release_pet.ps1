@@ -36,6 +36,43 @@ $testReport = Join-Path `
     $projectRoot `
     ".test-sandbox\release-smoke\$runId\unit-tests\report.json"
 
+function Invoke-WaitingExecutable {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Executable,
+        [Parameter(Mandatory = $true)]
+        [string[]]$Arguments,
+        [int]$TimeoutMilliseconds = 60000
+    )
+
+    $startInfo = [Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = $Executable
+    $startInfo.WorkingDirectory = $projectRoot
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
+    foreach ($argument in $Arguments) {
+        [void]$startInfo.ArgumentList.Add([string]$argument)
+    }
+
+    $smokeProcess = [Diagnostics.Process]::new()
+    $smokeProcess.StartInfo = $startInfo
+    try {
+        if (-not $smokeProcess.Start()) {
+            throw "无法启动打包后 EXE 烟测。"
+        }
+        if (-not $smokeProcess.WaitForExit($TimeoutMilliseconds)) {
+            $smokeProcess.Kill($true)
+            $smokeProcess.WaitForExit()
+            throw "打包后 EXE 烟测超时，已停止隔离测试进程。"
+        }
+        return [int]$smokeProcess.ExitCode
+    }
+    finally {
+        $smokeProcess.Dispose()
+    }
+}
+
 try {
 Remove-Item Env:ONEPIC_USER_ROOT -ErrorAction SilentlyContinue
 Remove-Item Env:ONEPIC_PET_MANIFEST -ErrorAction SilentlyContinue
@@ -63,6 +100,21 @@ if ($LASTEXITCODE -ne 0) {
     -Existing `
     -TestReportPath $testReport
 if ($LASTEXITCODE -ne 0) { throw "桌宠构建与激活失败。" }
+if (-not (Test-Path -LiteralPath $testReport -PathType Leaf)) {
+    throw "单元测试已返回但未生成绑定报告。"
+}
+$testReportData = Get-Content `
+    -LiteralPath $testReport `
+    -Raw `
+    -Encoding UTF8 | ConvertFrom-Json
+if (
+    [int]$testReportData.schema_version -ne 1 -or
+    [string]$testReportData.status -ne "passed" -or
+    -not [bool]$testReportData.unit_only -or
+    [int]$testReportData.pytest_exit_code -ne 0
+) {
+    throw "单元测试报告未证明 UnitOnly pytest 成功。"
+}
 
 $smokeSettings = Join-Path $projectRoot ".test-sandbox\release-smoke\$runId\source-settings"
 $smokeCompanionData = Join-Path $projectRoot ".test-sandbox\release-smoke\$runId\source-companion"
@@ -258,25 +310,39 @@ $env:ONEPIC_COMPANION_DATA_DIR = $packagedCompanionData
 $packagedSmokeReport = Join-Path `
     $projectRoot `
     ".test-sandbox\release-smoke\$runId\packaged-startup\report.json"
-& ".\dist\OnePicDesktopPet\OnePicDesktopPet.exe" `
-    --smoke-test-ms 2200 `
-    --smoke-report $packagedSmokeReport `
-    --smoke-expected-pet-id $PetId
-if ($LASTEXITCODE -ne 0) { throw "打包后 EXE 烟测失败。" }
+$packagedExecutable = Join-Path `
+    $projectRoot `
+    "dist\OnePicDesktopPet\OnePicDesktopPet.exe"
+$packagedSmokeExit = Invoke-WaitingExecutable `
+    -Executable $packagedExecutable `
+    -Arguments @(
+        "--smoke-test-ms", "2200",
+        "--smoke-report", $packagedSmokeReport,
+        "--smoke-expected-pet-id", $PetId
+    )
+if ($packagedSmokeExit -ne 0) { throw "打包后 EXE 烟测失败。" }
+if (-not (Test-Path -LiteralPath $packagedSmokeReport -PathType Leaf)) {
+    throw "打包后 EXE 烟测未生成绑定报告。"
+}
 $packagedCompanionSmokeRoot = Join-Path `
     $projectRoot `
     ".test-sandbox\release-smoke\$runId\packaged-double-click-chat"
 $packagedDoubleClickSmokeReport = Join-Path `
     $packagedCompanionSmokeRoot `
     "report.json"
-& ".\dist\OnePicDesktopPet\OnePicDesktopPet.exe" `
-    --smoke-double-click-chat-output `
-    $packagedDoubleClickSmokeReport `
-    --smoke-double-click-chat-capture `
-    (Join-Path $packagedCompanionSmokeRoot "compact-chat.png") `
-    --smoke-expected-pet-id $PetId
-if ($LASTEXITCODE -ne 0) {
+$packagedDoubleClickExit = Invoke-WaitingExecutable `
+    -Executable $packagedExecutable `
+    -Arguments @(
+        "--smoke-double-click-chat-output", $packagedDoubleClickSmokeReport,
+        "--smoke-double-click-chat-capture",
+        (Join-Path $packagedCompanionSmokeRoot "compact-chat.png"),
+        "--smoke-expected-pet-id", $PetId
+    )
+if ($packagedDoubleClickExit -ne 0) {
     throw "打包后 EXE 双击快捷聊天与零自动请求烟测失败。"
+}
+if (-not (Test-Path -LiteralPath $packagedDoubleClickSmokeReport -PathType Leaf)) {
+    throw "打包后 EXE 双击快捷聊天烟测未生成绑定报告。"
 }
 
 $releaseRoot = Join-Path $projectRoot "dist\releases\$PetId-$runId"

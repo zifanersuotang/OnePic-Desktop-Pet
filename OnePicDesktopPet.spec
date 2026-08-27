@@ -52,6 +52,19 @@ a = Analysis(
     noarchive=False,
     optimize=0,
 )
+# Windows 自带 ICU 为 Qt 6 提供不带版本后缀的导出；Codex/Poppler PATH 中的
+# icuuc.dll 只导出 *_78 符号，若被 PyInstaller 收入顶层会遮蔽系统 ICU，导致
+# 打包后的 QtCore 以 WinError 127 启动失败。这里只拒绝顶层外部 ICU，不影响
+# PySide6 自身目录中的合法运行文件。
+blocked_top_level_icu = {"icuuc.dll", "icudt78.dll"}
+a.binaries = [
+    item
+    for item in a.binaries
+    if not (
+        "/" not in item[0].replace("\\", "/").strip("/")
+        and Path(item[0]).name.lower() in blocked_top_level_icu
+    )
+]
 # 本程序不使用 Qt Quick Controls；PySide6 hook 默认收集的 FluentWinUI3
 # 主题包含 140+ 字符的资源路径，会让 Windows 资源管理器在较深目录解压失败。
 # 只排除该未使用主题，保留 Qt Widgets、WebEngine 和其余 Qt 运行文件。
